@@ -9,11 +9,23 @@ import {
 } from './services/trafficEngine.js';
 import { createBackendApp } from './app.js';
 import { logger } from './utils/logger.js';
+import { provisionSampleLibraryFiles } from './data/downloadLibrary.js';
 
 async function bootstrapServer() {
   // 1. Initialize Live Card Bus & Database BEFORE accepting traffic so no early
   //    request can hit an unseeded standby store or uninitialized MySQL pool.
   await initLiveCardBus();
+  // Provision the built-in sample download library. `storage/` is gitignored
+  // runtime state, so without this a fresh clone has an EMPTY /files/library
+  // and every signed-download endpoint 404s.
+  const sampleLibrary = provisionSampleLibraryFiles();
+  if (sampleLibrary.created.length > 0) {
+    log.info({ created: sampleLibrary.created }, 'Provisioned sample download library files');
+  }
+  if (sampleLibrary.failed.length > 0) {
+    // Never crash the boot for a fixture write failure — report it honestly.
+    log.warn({ failed: sampleLibrary.failed }, 'Could not provision some sample library files');
+  }
   const dbInfo = await initDatabase();
   const engine = await getMediaBinariesStatus();
 

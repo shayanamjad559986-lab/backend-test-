@@ -891,6 +891,33 @@ describe('UltraDownloader V10.1 — Full Spec Coverage (offline)', () => {
   });
 
   // 25. Telemetry honesty
+  it('24a. The download library self-provisions real, valid PDF/ZIP files (fresh clone works)', async () => {
+    const fs = await import('node:fs/promises');
+    const { FILES_ROOT, provisionSampleLibraryFiles, listLibraryFiles } = await import(
+      '../src/data/downloadLibrary.js'
+    );
+
+    // Simulate a fresh checkout: `storage/` is gitignored, so it is empty.
+    await fs.rm(FILES_ROOT, { recursive: true, force: true });
+    const result = provisionSampleLibraryFiles();
+    expect(result.failed).toEqual([]);
+    expect(listLibraryFiles().length).toBeGreaterThan(0);
+
+    const pdf = await fs.readFile(`${FILES_ROOT}/UltraDownloader_Sample_Guide.pdf`);
+    expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+    // A PDF must END with %%EOF (padding after it breaks readers).
+    expect(pdf.subarray(-6).toString('latin1').trim()).toBe('%%EOF');
+
+    const zip = await fs.readFile(`${FILES_ROOT}/UltraDownloader_Sample_Pack.zip`);
+    expect(zip.subarray(0, 2).toString('latin1')).toBe('PK');
+    // End-Of-Central-Directory signature proves a complete, valid archive.
+    expect(zip.subarray(-22, -18).toString('hex')).toBe('504b0506');
+
+    // Provisioning is idempotent and never overwrites existing files.
+    const again = provisionSampleLibraryFiles();
+    expect(again.created).toEqual([]);
+  });
+
   it('24b. No service sets a wildcard CORS header on byte-carrying responses', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');

@@ -12,6 +12,7 @@ import { adminRouter } from './routes/adminRoutes.js';
 import { seoSitemapRouter } from './routes/seoSitemapRoutes.js';
 import { AppError, sendError } from './utils/errors.js';
 import { logger } from './utils/logger.js';
+import { provisionSampleLibraryFiles } from './data/downloadLibrary.js';
 
 // A request is identified by its TRUSTED client IP (never a header the client
 // can forge) plus, for authenticated endpoints, the account it authenticates as.
@@ -28,6 +29,11 @@ function jsonLimitMessage(code, message) {
 }
 
 export function createBackendApp() {
+  // The download library lives in gitignored `storage/`, so a fresh checkout
+  // has no sample files. Provision them here as well as at boot, so any
+  // embedding (tests, CLI, alternate entrypoint) still serves real bytes.
+  provisionSampleLibraryFiles();
+
   const app = express();
 
   // Trusted-proxy handling ONLY affects `req.ip`; rate limiting and every
