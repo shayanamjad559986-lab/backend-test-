@@ -1,0 +1,13 @@
+# Secrets & local config — never commit real credentials
+.env
+.env.local
+.env.*.local
+
+# Dependencies & build output
+node_modules/
+dist/
+build/
+
+# Runtime / OS artefacts
+*.log
+.DS_Store
