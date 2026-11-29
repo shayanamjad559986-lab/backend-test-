@@ -132,7 +132,7 @@ CREATE TABLE `saved_vault_videos` (
   `duration_text` VARCHAR(64) NOT NULL,
   `resolution_label` VARCHAR(64) NOT NULL,
   `file_size_bytes` BIGINT NOT NULL DEFAULT 0,
-  `file_present_on_disk` TINYINT(1) NOT NULL DEFAULT 1,
+  `file_present_on_disk` TINYINT(1) NOT NULL DEFAULT 0,
   `is_pinned` TINYINT(1) NOT NULL DEFAULT 0,
   `is_adult` TINYINT(1) NOT NULL DEFAULT 0,
   `admin_notes` TEXT NULL,
@@ -199,6 +199,7 @@ CREATE TABLE `download_jobs` (
   `error_message` TEXT NULL,
   `created_at` VARCHAR(64) NOT NULL,
   INDEX `idx_dl_ip_created` (`requester_ip`, `created_at`),
+  INDEX `idx_dl_user_created` (`user_id`, `created_at`),
   INDEX `idx_dl_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 

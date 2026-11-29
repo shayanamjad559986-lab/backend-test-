@@ -22,7 +22,12 @@ Log.setLevel(Log.Level.NONE);
 import { sqlQuery } from '../db/database.js';
 import { ENV } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
-import { assertSafeOutboundUrl, fetchSafeOutbound, normalizeCommonMirrorTypos } from '../security/antiSsrfGuard.js';
+import {
+  assertSafeOutboundUrl,
+  fetchSafeOutbound,
+  isHostnameMatch,
+  normalizeCommonMirrorTypos,
+} from '../security/antiSsrfGuard.js';
 import { decryptVaultSecret } from '../security/cryptoVault.js';
 import { PLATFORM_DEFINITIONS, detectPlatformFromUrl } from '../data/platformDefinitions.js';
 import { isTeraboxEcosystemUrl, analyzeTeraboxShareLink } from './teraboxEngine.js';
@@ -251,18 +256,44 @@ export function wrapDirectPassThroughUrl(directMediaUrl, fileName, referer = '')
   }`;
 }
 
+export function cookieTxtToHeader(cookieTxt = '') {
+  const raw = String(cookieTxt || '').trim();
+  if (!raw) return '';
+  const pairs = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.includes('\t')) {
+      const cols = trimmed.split('\t');
+      if (cols.length >= 7 && cols[5].trim()) {
+        pairs.push(`${cols[5].trim()}=${cols[6].trim()}`);
+      }
+    } else if (trimmed.includes('=')) {
+      pairs.push(trimmed);
+    }
+  }
+  return pairs.join('; ');
+}
+
 export async function prepareCookieFileIfAvailable(platformId = '', ephemeralCookiesTxt = '') {
   let cookieContent = String(ephemeralCookiesTxt || '').trim();
   if (!cookieContent && platformId) {
-    const stored = await sqlQuery(
-      'SELECT iv_hex, auth_tag_hex, ciphertext_hex FROM encrypted_cookies WHERE platform_id = ? ORDER BY updated_at DESC LIMIT 1',
-      [platformId]
-    ).catch(() => []);
-    if (stored[0]) {
-      try {
-        cookieContent = decryptVaultSecret(stored[0]);
-      } catch {
-        cookieContent = '';
+    const candidates = [platformId];
+    if (platformId === 'terabox' || platformId.startsWith('terabox')) {
+      candidates.push('terabox_app', 'terabox_com', 'terabox', '1024tera');
+    }
+    for (const candidateId of Array.from(new Set(candidates))) {
+      const stored = await sqlQuery(
+        'SELECT iv_hex, auth_tag_hex, ciphertext_hex FROM encrypted_cookies WHERE platform_id = ? ORDER BY updated_at DESC LIMIT 1',
+        [candidateId]
+      ).catch(() => []);
+      if (stored[0]) {
+        try {
+          cookieContent = decryptVaultSecret(stored[0]);
+          if (cookieContent) break;
+        } catch {
+          cookieContent = '';
+        }
       }
     }
   }
@@ -274,11 +305,11 @@ export function normalizeExtractorTarget(rawUrl) {
   try {
     const parsed = new URL(cleaned);
     const host = parsed.hostname.toLowerCase();
-    if (host.includes('youtu.be')) {
+    if (isHostnameMatch(host, 'youtu.be')) {
       const vid = parsed.pathname.replace(/^\//, '').split('/')[0];
       if (vid) return `https://www.youtube.com/watch?v=${vid}`;
     }
-    if (host.includes('youtube.com')) {
+    if (isHostnameMatch(host, 'youtube.com')) {
       const shortsMatch = /\/shorts\/([a-zA-Z0-9_-]{8,15})/.exec(parsed.pathname);
       if (shortsMatch) return `https://www.youtube.com/watch?v=${shortsMatch[1]}`;
       const embedMatch = /\/embed\/([a-zA-Z0-9_-]{8,15})/.exec(parsed.pathname);
@@ -294,10 +325,10 @@ export function extractYoutubeVideoId(rawUrl) {
   try {
     const u = new URL(rawUrl);
     const h = u.hostname.toLowerCase();
-    if (h.includes('youtu.be')) {
+    if (isHostnameMatch(h, 'youtu.be')) {
       return u.pathname.replace(/^\//, '').split('/')[0] || '';
     }
-    if (h.includes('youtube.com')) {
+    if (isHostnameMatch(h, 'youtube.com')) {
       if (u.searchParams.get('v')) return u.searchParams.get('v');
       const m = /\/(shorts|embed|live|v)\/([a-zA-Z0-9_-]{8,15})/.exec(u.pathname);
       if (m) return m[2];
@@ -523,13 +554,12 @@ async function inspectDirectMediaUrl(url, platform, fallbackTitle = '', fallback
   const title = fallbackTitle || rawName || 'Direct High-Speed Media Stream';
   const isHls = /\.m3u8(\?|$)/i.test(url) || contentType.includes('mpegurl');
   const isAudio = /\.(mp3|m4a|ogg|wav)(\?|$)/i.test(url) || contentType.startsWith('audio/');
-  const ext = isAudio ? 'mp3' : 'mp4';
+  const ext = isAudio ? 'mp3' : isHls ? 'ts' : 'mp4';
 
-  const passUrl = wrapDirectPassThroughUrl(
-    url,
-    buildSafeDownloadFileName(title, 'Direct_Original', ext),
-    url
-  );
+  const dlFileName = buildSafeDownloadFileName(title, isHls ? 'HLS_Stream' : 'Direct_Original', ext);
+  const passUrl = isHls
+    ? `/api/v1/stream/hls-download/${encodeURIComponent(dlFileName)}?url=${encodeURIComponent(url)}`
+    : wrapDirectPassThroughUrl(url, dlFileName, url);
   const proxyUrl = `/api/v1/stream/proxy?url=${encodeURIComponent(url)}`;
 
   return {
@@ -957,7 +987,7 @@ async function tryDailymotionExtractor(healedUrl, platform) {
     return null;
   }
   const host = parsed.hostname.toLowerCase();
-  if (!/dailymotion\.com|dai\.ly$/.test(host)) return null;
+  if (!isHostnameMatch(host, 'dailymotion.com') && !isHostnameMatch(host, 'dai.ly')) return null;
 
   let videoId = '';
   // New format: /video/<id> · Embed: /embed/video/<id> · Old: /video/<slug>/<id>
@@ -965,7 +995,7 @@ async function tryDailymotionExtractor(healedUrl, platform) {
   const oldFormat = /\/(?:video|embed\/video|hub)\/[^/]+\/([a-zA-Z0-9]{6,})(?:[/?#]|$)/.exec(parsed.pathname);
   if (oldFormat) videoId = oldFormat[1];
   else if (newFormat) videoId = newFormat[1];
-  if (/^dai\.ly$/.test(host)) videoId = parsed.pathname.replace(/\//g, '');
+  if (isHostnameMatch(host, 'dai.ly')) videoId = parsed.pathname.replace(/\//g, '');
   if (!videoId) return null;
 
   const metaRes = await fetchSafeOutbound(`https://www.dailymotion.com/player/metadata/video/${videoId}`, {
@@ -986,6 +1016,7 @@ async function tryDailymotionExtractor(healedUrl, platform) {
   const title = String(meta.title || 'Dailymotion Video').trim();
   const thumbnailUrl = String(meta.thumbnail_url || '').trim();
   const durationText = meta.duration ? `${Math.floor(meta.duration / 60)}m ${meta.duration % 60}s` : 'Video';
+  const canonicalDmUrl = `https://www.dailymotion.com/video/${videoId}`;
 
   const sources = mp4s.length > 0 ? mp4s : [hls];
   const videoAudio = sources.map((item, index) => {
@@ -1004,14 +1035,14 @@ async function tryDailymotionExtractor(healedUrl, platform) {
       sizeBytes: 0,
       directCdnUrl: item.url,
       streamUrl: isHls
-        ? `/api/v1/stream/hls-download/Dailymotion_Stream.ts?url=${encodeURIComponent(item.url)}`
-        : `/api/v1/stream/direct-download/Dailymotion_Video.mp4?url=${encodeURIComponent(item.url)}`,
+        ? `/api/v1/stream/hls-download/Dailymotion_Stream.ts?url=${encodeURIComponent(item.url)}&referer=${encodeURIComponent(canonicalDmUrl)}`
+        : `/api/v1/stream/direct-download/Dailymotion_Video.mp4?url=${encodeURIComponent(item.url)}&referer=${encodeURIComponent(canonicalDmUrl)}`,
     };
   });
 
   return {
     platform,
-    canonicalUrl: `https://www.dailymotion.com/video/${videoId}`,
+    canonicalUrl: canonicalDmUrl,
     extractorTier: 'dailymotion_metadata',
     media: {
       title,
@@ -1023,7 +1054,7 @@ async function tryDailymotionExtractor(healedUrl, platform) {
       subtitles: [],
       previewPlayer: {
         mode: videoAudio[0].formatExt === 'ts' ? 'hls_proxy' : 'direct_range_proxy',
-        streamUrl: videoAudio[0].streamUrl,
+        streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(videoAudio[0].directCdnUrl)}&referer=${encodeURIComponent(canonicalDmUrl)}`,
       },
       streams: { videoWithAudio: videoAudio, videoOnly: [], audioOnly: [] },
     },
@@ -1031,7 +1062,7 @@ async function tryDailymotionExtractor(healedUrl, platform) {
   };
 }
 
-async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
+async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader = '') {
   const parsed = new URL(healedUrl);
   const host = parsed.hostname.toLowerCase();
 
@@ -1154,7 +1185,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
   }
 
   // B) TikTok No-Watermark HD API
-  if (host.includes('tiktok.com')) {
+  if (isHostnameMatch(host, 'tiktok.com')) {
     const tkRes = await fetchSafeOutbound(
       `https://www.tikwm.com/api/?hd=1&url=${encodeURIComponent(healedUrl)}`,
       {
@@ -1270,7 +1301,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
   }
 
   // C) Twitter / X Direct MP4 API (`api.vxtwitter.com`)
-  if (host === 'x.com' || host.endsWith('.x.com') || host.includes('twitter.com')) {
+  if (isHostnameMatch(host, 'x.com') || isHostnameMatch(host, 'twitter.com')) {
     const vxUrl = `https://api.vxtwitter.com${parsed.pathname}`;
     const vxRes = await fetchSafeOutbound(vxUrl, {
       headers: { 'User-Agent': CHROME_DESKTOP_UA },
@@ -1336,25 +1367,103 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
     }
   }
 
-  // D) Reddit Direct `v.redd.it` MP4 JSON API
-  if (host.includes('reddit.com')) {
+  // D) Reddit Direct `v.redd.it` MP4 & HLS JSON API
+  if (isHostnameMatch(host, 'reddit.com')) {
     const jsonEndpoint = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}.json`;
     const rdRes = await fetchSafeOutbound(jsonEndpoint, {
-      headers: { 'User-Agent': CHROME_DESKTOP_UA },
+      headers: {
+        'User-Agent': CHROME_DESKTOP_UA,
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
       signal: AbortSignal.timeout(10000),
     }).catch(() => null);
     const rdJson = rdRes?.ok ? await rdRes.json().catch(() => null) : null;
     const post = rdJson?.[0]?.data?.children?.[0]?.data;
     const rv = post?.secure_media?.reddit_video || post?.media?.reddit_video;
-    if (rv?.fallback_url) {
+    if (rv?.hls_url || rv?.fallback_url) {
       const title = post.title || 'Reddit Video';
-      const passUrl = wrapDirectPassThroughUrl(
-        rv.fallback_url,
-        buildSafeDownloadFileName(title, `${rv.height || 720}p`, 'mp4'),
-        healedUrl
-      );
+      const videoAudio = [];
+      const videoOnly = [];
+      const audioOnly = [];
+
+      // Reddit HLS carries muxed audio; DASH fallback_url is strictly video-only!
+      if (rv.hls_url) {
+        const hlsName = buildSafeDownloadFileName(title, `${rv.height || 720}p_HLS`, 'ts');
+        videoAudio.push({
+          formatId: 'rd-hls',
+          formatSelector: 'reddit_hls',
+          label: `${rv.height || 720}p HLS (Video + Audio) — Direct Download`,
+          qualityKey: `${rv.height || 720}p`,
+          qualityTitle: `${rv.height || 720}p HLS`,
+          qualitySub: 'Video + Audio',
+          height: rv.height || 720,
+          fps: 30,
+          formatExt: 'ts',
+          hasAudio: true,
+          hasVideo: true,
+          requiresMux: false,
+          badge: 'Video + Audio',
+          sizeBytes: null,
+          directCdnUrl: rv.hls_url,
+          streamUrl: `/api/v1/stream/hls-download/${encodeURIComponent(hlsName)}?url=${encodeURIComponent(rv.hls_url)}&referer=${encodeURIComponent(healedUrl)}`,
+        });
+      }
+      if (rv.fallback_url) {
+        const passUrl = wrapDirectPassThroughUrl(
+          rv.fallback_url,
+          buildSafeDownloadFileName(title, `${rv.height || 720}p`, 'mp4'),
+          healedUrl
+        );
+        videoOnly.push({
+          formatId: 'rd-hd-mp4',
+          formatSelector: 'reddit_hd_mp4',
+          label: `${rv.height || 720}p MP4 (Video Only — Reddit DASH)`,
+          qualityKey: `${rv.height || 720}p`,
+          qualityTitle: `${rv.height || 720}p MP4`,
+          qualitySub: 'Video-Only DASH',
+          height: rv.height || 720,
+          fps: 30,
+          formatExt: 'mp4',
+          hasAudio: false,
+          hasVideo: true,
+          requiresMux: true,
+          badge: 'Video Only',
+          sizeBytes: null,
+          directCdnUrl: rv.fallback_url,
+          streamUrl: passUrl,
+        });
+        if (!rv.is_gif) {
+          const dashAudioUrl = rv.fallback_url.replace(/DASH_\d+\.mp4/i, 'DASH_AUDIO_128.mp4');
+          if (dashAudioUrl !== rv.fallback_url) {
+            audioOnly.push({
+              formatId: 'rd-audio',
+              formatSelector: 'reddit_audio',
+              label: 'Reddit DASH Audio Track (M4A)',
+              qualityKey: 'audio_m4a',
+              qualityTitle: 'Audio 128k',
+              qualitySub: 'Direct M4A',
+              height: null,
+              fps: null,
+              formatExt: 'm4a',
+              hasAudio: true,
+              hasVideo: false,
+              requiresMux: false,
+              badge: 'Audio',
+              sizeBytes: null,
+              directCdnUrl: dashAudioUrl,
+              streamUrl: wrapDirectPassThroughUrl(
+                dashAudioUrl,
+                buildSafeDownloadFileName(title, 'Audio', 'm4a'),
+                healedUrl
+              ),
+            });
+          }
+        }
+      }
+
+      const primaryPreview = rv.hls_url || rv.fallback_url;
       return {
-        extractorTier: 'Pure Node.js Reddit Direct MP4 Engine',
+        extractorTier: 'Pure Node.js Reddit Direct Stream Engine',
         platform,
         canonicalUrl: healedUrl,
         media: {
@@ -1370,33 +1479,14 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
           estimatedBestSizeBytes: null,
           isAdult: Boolean(post.over_18),
           previewPlayer: {
-            mode: 'direct_range_proxy',
-            streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(rv.fallback_url)}`,
+            mode: rv.hls_url ? 'hls_proxy' : 'direct_range_proxy',
+            streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(primaryPreview)}`,
           },
         },
         streams: {
-          videoAudio: [
-            {
-              formatId: 'rd-hd-mp4',
-              formatSelector: 'reddit_hd_mp4',
-              label: `${rv.height || 720}p HD — Direct PC IDM / Chrome Download`,
-              qualityKey: '720p',
-              qualityTitle: `${rv.height || 720}p MP4`,
-              qualitySub: 'IDM / Chrome Direct',
-              height: rv.height || 720,
-              fps: 30,
-              formatExt: 'mp4',
-              hasAudio: true,
-              hasVideo: true,
-              requiresMux: false,
-              badge: 'Direct MP4',
-              sizeBytes: null,
-              directCdnUrl: rv.fallback_url,
-              streamUrl: passUrl,
-            },
-          ],
-          videoOnly: [],
-          audioOnly: [],
+          videoAudio: videoAudio.length > 0 ? videoAudio : videoOnly,
+          videoOnly,
+          audioOnly,
           subtitles: [],
         },
         folderItems: [],
@@ -1405,12 +1495,16 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
   }
 
   // E) Vimeo Player Config API (`player.vimeo.com/video/<id>`)
-  if (host.includes('vimeo.com')) {
+  if (isHostnameMatch(host, 'vimeo.com')) {
     const vmMatch = /\/(?:video\/)?(\d{5,15})/.exec(parsed.pathname);
     if (vmMatch) {
       const vid = vmMatch[1];
       const vRes = await fetchSafeOutbound(`https://player.vimeo.com/video/${vid}`, {
-        headers: { 'User-Agent': CHROME_DESKTOP_UA, Referer: healedUrl },
+        headers: {
+          'User-Agent': CHROME_DESKTOP_UA,
+          Referer: healedUrl,
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        },
         signal: AbortSignal.timeout(12000),
       }).catch(() => null);
       const vHtml = vRes?.ok ? await vRes.text() : '';
@@ -1418,7 +1512,14 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
       if (markerIdx !== -1) {
         const braceIdx = vHtml.indexOf('{', markerIdx);
         const rawJson = braceIdx !== -1 ? extractBalancedJson(vHtml, braceIdx) : '';
-        const cfg = rawJson ? JSON.parse(rawJson) : null;
+        let cfg = null;
+        if (rawJson) {
+          try {
+            cfg = JSON.parse(rawJson);
+          } catch {
+            cfg = null;
+          }
+        }
         if (cfg?.video) {
           const title = cfg.video.title || `Vimeo_${vid}`;
           const durationSec = Number(cfg.video.duration || 0);
@@ -1539,9 +1640,12 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
   }
 
   // F) SoundCloud Direct Progressive MP3 Stream Engine
-  if (host.includes('soundcloud.com')) {
+  if (isHostnameMatch(host, 'soundcloud.com')) {
     const scRes = await fetchSafeOutbound(healedUrl, {
-      headers: { 'User-Agent': CHROME_DESKTOP_UA },
+      headers: {
+        'User-Agent': CHROME_DESKTOP_UA,
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
       signal: AbortSignal.timeout(12000),
     }).catch(() => null);
     const scHtml = scRes?.ok ? await scRes.text() : '';
@@ -1549,7 +1653,14 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform) {
     if (hydIdx !== -1) {
       const arrIdx = scHtml.indexOf('[', hydIdx);
       const rawArr = arrIdx !== -1 ? extractBalancedJson(scHtml, arrIdx) : '';
-      const hydrated = rawArr ? JSON.parse(rawArr) : [];
+      let hydrated = [];
+      if (rawArr) {
+        try {
+          hydrated = JSON.parse(rawArr);
+        } catch {
+          hydrated = [];
+        }
+      }
       const sound = hydrated.find((x) => x.hydratable === 'sound')?.data;
       if (sound?.media?.transcodings?.length) {
         if (!cachedScClientId.id || Date.now() > cachedScClientId.expiresAt) {
@@ -1684,6 +1795,9 @@ export async function analyzeMediaUrl({
       : null;
 
   const runCoreAnalysis = async () => {
+    const rawCookiesTxt = await prepareCookieFileIfAvailable(platform.id, ephemeralCookiesTxt);
+    const cookieHeader = cookieTxtToHeader(rawCookiesTxt);
+
     // 1. Direct Media Files (.mp4 / .mkv / .webm / .m3u8 / .mp3 / .m4a)
     if (/\.(mp4|mkv|webm|m3u8|mp3|m4a)(\?.*)?$/i.test(healedInput)) {
       return inspectDirectMediaUrl(healedInput, platform);
@@ -1691,7 +1805,8 @@ export async function analyzeMediaUrl({
 
     // 2. TeraBox + iTeraPlay + TeraViralHub + All 32 Cloud Mirrors
     if (isTeraboxEcosystemUrl(healedInput)) {
-      const cookies = await prepareCookieFileIfAvailable('terabox', ephemeralCookiesTxt);
+      const cookies =
+        rawCookiesTxt || (await prepareCookieFileIfAvailable('terabox', ephemeralCookiesTxt));
       const tbRes = await analyzeTeraboxShareLink({
         rawUrl: healedInput,
         platform,
@@ -1715,14 +1830,21 @@ export async function analyzeMediaUrl({
       return dmResult;
     }
 
-    // 4. Dedicated Social & Open Federated APIs (PeerTube / TikTok / X / Reddit)
-    const socialResult = await tryDedicatedSocialApiExtractors(healedInput, platform);
+    // 4. Dedicated Social & Open Federated APIs (PeerTube / TikTok / X / Reddit / Vimeo / SoundCloud)
+    const socialResult = await tryDedicatedSocialApiExtractors(healedInput, platform, cookieHeader);
     if (socialResult) {
       return socialResult;
     }
 
-    // 4b. Extended platform APIs (Reddit / OK.ru / BitChute / VK / Bilibili / Odysee)
-    const extendedResult = await tryExtendedEmbedExtractors(healedInput, platform).catch(() => null);
+    // 4b. Extended platform & cloud-host APIs (Reddit / OK.ru / BitChute / VK / Bilibili / Odysee + 14 Cloud Hosts)
+    const extendedResult = await tryExtendedEmbedExtractors(
+      healedInput,
+      platform,
+      cookieHeader
+    ).catch((err) => {
+      if (err instanceof AppError) throw err;
+      return null;
+    });
     if (extendedResult) {
       return extendedResult;
     }
@@ -1730,7 +1852,7 @@ export async function analyzeMediaUrl({
     // 5. UNIVERSAL Deep HTML sniffer — works for ANY website (og:video, JSON-LD,
     //    <video>, data-* players, JW/Video.js/Plyr, escaped JS urls, iframes…)
     if (_depth < 4) {
-      const sniffed = await sniffEmbeddedStreamFromWebPage(healedInput).catch(() => null);
+      const sniffed = await sniffEmbeddedStreamFromWebPage(healedInput, cookieHeader).catch(() => null);
       if (sniffed && sniffed.targetUrl) {
         if (sniffed.kind === 'direct_media') {
           return inspectDirectMediaUrl(

@@ -9,7 +9,7 @@ const MAX_LIVE_CARDS = 200;
 const CARD_TTL_MS = 2 * 60 * 60 * 1000;
 
 const volatileCardsMap = new Map();
-const sseClients = new Set();
+const sseClients = new Map(); // res -> heartbeatTimer
 
 export async function initLiveCardBus() {
   return true;
@@ -36,12 +36,14 @@ function writeSseFrame(res, eventName, payload) {
       res.flush();
     }
   } catch {
+    const timer = sseClients.get(res);
+    if (timer) clearInterval(timer);
     sseClients.delete(res);
   }
 }
 
 function broadcastLiveCardEvent(eventName, payload) {
-  for (const clientRes of sseClients) {
+  for (const clientRes of sseClients.keys()) {
     writeSseFrame(clientRes, eventName, payload);
   }
 }
@@ -138,10 +140,6 @@ export function attachAdminSseClient(req, res) {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  sseClients.add(res);
-
-  writeSseFrame(res, 'snapshot', getAllVolatileCards());
-
   const heartbeatTimer = setInterval(() => {
     try {
       res.write(`: heartbeat ${Date.now()}\n\n`);
@@ -151,9 +149,26 @@ export function attachAdminSseClient(req, res) {
       sseClients.delete(res);
     }
   }, 15000);
+  heartbeatTimer.unref?.();
+
+  sseClients.set(res, heartbeatTimer);
+
+  writeSseFrame(res, 'snapshot', getAllVolatileCards());
 
   req.on('close', () => {
     clearInterval(heartbeatTimer);
     sseClients.delete(res);
   });
+}
+
+export function closeAllAdminSseClients() {
+  for (const [res, timer] of sseClients.entries()) {
+    clearInterval(timer);
+    try {
+      res.end();
+    } catch {
+      // ignore already-closed sockets
+    }
+  }
+  sseClients.clear();
 }

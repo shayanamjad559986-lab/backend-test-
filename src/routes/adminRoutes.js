@@ -13,7 +13,11 @@ import {
   signAdminAccessToken,
   encryptVaultSecret,
   sanitizeCustomSvg,
+  revokeToken,
+  revokeAllAdminTokens,
 } from '../security/cryptoVault.js';
+import { assertSafeOutboundUrl } from '../security/antiSsrfGuard.js';
+import { clearReadThroughCache } from '../services/trafficEngine.js';
 import {
   enforceAdminIpAllowlist,
   assertAdminIpNotBanned,
@@ -75,6 +79,7 @@ adminRouter.post(
     res.cookie('ud_padlock_ticket', padlockTicket, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: ENV.IS_PROD,
       maxAge: 10 * 60 * 1000,
       path: '/',
     });
@@ -139,6 +144,7 @@ adminRouter.post(
     res.cookie('ud_admin_jwt', adminAccessToken, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: ENV.IS_PROD,
       maxAge: 8 * 60 * 60 * 1000,
       path: '/',
     });
@@ -154,9 +160,27 @@ adminRouter.post(
   })
 );
 
-adminRouter.post('/auth/logout', (_req, res) => {
-  res.clearCookie('ud_admin_jwt', { path: '/' });
-  res.clearCookie('ud_padlock_ticket', { path: '/' });
+adminRouter.post('/auth/logout', (req, res) => {
+  if (req.adminToken) revokeToken(req.adminToken);
+  const adminHeader = String(req.headers['x-admin-token'] || '').trim();
+  if (adminHeader) {
+    revokeToken(adminHeader.startsWith('Bearer ') ? adminHeader.slice(7).trim() : adminHeader);
+  }
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) revokeToken(authHeader.slice(7).trim());
+  if (req.cookies?.ud_admin_jwt) revokeToken(req.cookies.ud_admin_jwt);
+  res.clearCookie('ud_admin_jwt', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: ENV.IS_PROD,
+    path: '/',
+  });
+  res.clearCookie('ud_padlock_ticket', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: ENV.IS_PROD,
+    path: '/',
+  });
   return sendSuccess(res, { loggedOut: true });
 });
 
@@ -288,7 +312,8 @@ adminRouter.post(
         maxResolutionLabel: card.resolutionLabel,
         fileSizeBytes: Number(card.estimatedSizeBytes || 0),
         sizeBytes: Number(card.estimatedSizeBytes || 0),
-        filePresentOnDisk: true,
+        filePresentOnDisk: false,
+        archiveStatus: 'archiving',
         isPinned: Boolean(isPinned),
         isAdult: Boolean(card.isAdult),
         adminNotes: notes,
@@ -384,7 +409,19 @@ adminRouter.get(
     if (rows[0].local_file_path && fsSync.existsSync(rows[0].local_file_path)) {
       return streamLocalFileWithRange(req, res, rows[0].local_file_path, 'video/mp4');
     }
-    return res.redirect(rows[0].stream_url);
+    const fallbackUrl = String(rows[0].stream_url || '').trim();
+    if (!fallbackUrl || fallbackUrl.includes(`/vault/${rows[0].id}/stream`)) {
+      throw new AppError(
+        404,
+        'VAULT_FILE_NOT_READY',
+        'Archived media file is not present on disk yet.'
+      );
+    }
+    if (fallbackUrl.startsWith('/api/v1/stream/') && !fallbackUrl.startsWith('//')) {
+      return res.redirect(302, fallbackUrl);
+    }
+    await assertSafeOutboundUrl(fallbackUrl, { performDnsCheck: true });
+    return res.redirect(302, fallbackUrl);
   })
 );
 
@@ -572,28 +609,51 @@ adminRouter.get(
   })
 );
 
+function mapSeoRow(r) {
+  const imp = Number(r.impressions || 0);
+  const clk = Number(r.clicks || 0);
+  const ctr = imp > 0 ? `${((clk / imp) * 100).toFixed(1)}%` : '0.0%';
+  return {
+    id: r.id,
+    keyword: r.keyword,
+    slug: r.slug,
+    impressions: imp,
+    clicks: clk,
+    ctr,
+    createdAt: r.created_at,
+  };
+}
+
+function mapFinanceRow(r) {
+  return {
+    id: r.id,
+    type: r.entry_type,
+    category: r.category,
+    website: r.website_label,
+    amount: Number(r.amount),
+    status: r.status,
+    date: r.entry_date,
+    notes: r.notes || '',
+  };
+}
+
+function mapCookieRow(r) {
+  return {
+    id: r.id,
+    platformId: r.platform_id,
+    label: r.platform_label,
+    maskedPreview: r.masked_preview,
+    status: r.status,
+    updatedAt: r.updated_at,
+  };
+}
+
 // Real SQL SEO Routes & Hit Counters
 adminRouter.get(
   '/seo/keywords',
   asyncHandler(async (_req, res) => {
     const rows = await sqlQuery('SELECT * FROM seo_keywords ORDER BY clicks DESC, created_at DESC');
-    return sendSuccess(
-      res,
-      rows.map((r) => {
-        const imp = Number(r.impressions || 0);
-        const clk = Number(r.clicks || 0);
-        const ctr = imp > 0 ? `${((clk / imp) * 100).toFixed(1)}%` : '0.0%';
-        return {
-          id: r.id,
-          keyword: r.keyword,
-          slug: r.slug,
-          impressions: imp,
-          clicks: clk,
-          ctr,
-          createdAt: r.created_at,
-        };
-      })
-    );
+    return sendSuccess(res, rows.map(mapSeoRow));
   })
 );
 
@@ -606,17 +666,33 @@ adminRouter.post(
       String(req.body?.slug || '')
         .trim()
         .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-') ||
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-|-$/g, '') ||
       kw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (!slug) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'A valid alphanumeric slug is required.');
+    }
+
+    const existing = await sqlQuery('SELECT slug FROM seo_keywords WHERE slug = ?', [slug]);
+    if (existing.length > 0) {
+      throw new AppError(409, 'DUPLICATE_SLUG', `SEO slug "${slug}" already exists.`);
+    }
 
     const id = `seo-${uuidv4().slice(0, 8)}`;
-    await sqlQuery(
-      `INSERT INTO seo_keywords (id, keyword, slug, impressions, clicks, created_at)
-       VALUES (?, ?, ?, 0, 0, ?)`,
-      [id, kw, slug, new Date().toISOString()]
-    );
+    try {
+      await sqlQuery(
+        `INSERT INTO seo_keywords (id, keyword, slug, impressions, clicks, created_at)
+         VALUES (?, ?, ?, 0, 0, ?)`,
+        [id, kw, slug, new Date().toISOString()]
+      );
+    } catch (err) {
+      if (err?.code === 'ER_DUP_ENTRY') {
+        throw new AppError(409, 'DUPLICATE_SLUG', `SEO slug "${slug}" already exists.`);
+      }
+      throw err;
+    }
     const rows = await sqlQuery('SELECT * FROM seo_keywords ORDER BY clicks DESC, created_at DESC');
-    return sendSuccess(res, rows, 201);
+    return sendSuccess(res, rows.map(mapSeoRow), 201);
   })
 );
 
@@ -625,7 +701,7 @@ adminRouter.delete(
   asyncHandler(async (req, res) => {
     await sqlQuery('DELETE FROM seo_keywords WHERE id = ?', [req.params.id]);
     const rows = await sqlQuery('SELECT * FROM seo_keywords ORDER BY clicks DESC, created_at DESC');
-    return sendSuccess(res, rows);
+    return sendSuccess(res, rows.map(mapSeoRow));
   })
 );
 
@@ -634,19 +710,7 @@ adminRouter.get(
   '/finance',
   asyncHandler(async (_req, res) => {
     const rows = await sqlQuery('SELECT * FROM finance_ledger ORDER BY created_at DESC');
-    return sendSuccess(
-      res,
-      rows.map((r) => ({
-        id: r.id,
-        type: r.entry_type,
-        category: r.category,
-        website: r.website_label,
-        amount: Number(r.amount),
-        status: r.status,
-        date: r.entry_date,
-        notes: r.notes || '',
-      }))
-    );
+    return sendSuccess(res, rows.map(mapFinanceRow));
   })
 );
 
@@ -674,7 +738,7 @@ adminRouter.post(
       ]
     );
     const rows = await sqlQuery('SELECT * FROM finance_ledger ORDER BY created_at DESC');
-    return sendSuccess(res, rows, 201);
+    return sendSuccess(res, rows.map(mapFinanceRow), 201);
   })
 );
 
@@ -683,7 +747,7 @@ adminRouter.delete(
   asyncHandler(async (req, res) => {
     await sqlQuery('DELETE FROM finance_ledger WHERE id = ?', [req.params.id]);
     const rows = await sqlQuery('SELECT * FROM finance_ledger ORDER BY created_at DESC');
-    return sendSuccess(res, rows);
+    return sendSuccess(res, rows.map(mapFinanceRow));
   })
 );
 
@@ -710,6 +774,7 @@ adminRouter.post(
        VALUES (?, ?, ?, ?, 'ACTIVE', 0, 0, 100, ?)`,
       [id, name, domain, mode, new Date().toISOString()]
     );
+    clearReadThroughCache('sql:websites_list');
     return sendSuccess(res, await loadWebsitesFromDb(), 201);
   })
 );
@@ -741,11 +806,11 @@ adminRouter.post(
         domains_json, example_url, seo_slug, is_adult, supports_search,
         supports_online_player, supports_download, supports_resume, is_enabled,
         health_status, known_limitations, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'globe', ?, ?, ?, ?, ?, 0, 1, 1, 1, 1, 'operational', ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, 'globe', ?, ?, ?, ?, ?, 0, 1, 0, 1, 1, 'operational', ?, ?)`,
       [
         id,
         displayName,
-        String(req.body?.subtitle || 'Custom SVG Stream Adapter'),
+        String(req.body?.subtitle || 'Custom SVG Stream Adapter — best-effort page scan'),
         category,
         String(req.body?.brandColor || req.body?.accentColor || '#2563EB'),
         sanitizedSvg,
@@ -753,10 +818,11 @@ adminRouter.post(
         `https://${domain}/`,
         seoSlug,
         category === 'adult_18' ? 1 : 0,
-        'Custom admin-registered SVG extractor.',
+        'Custom admin-registered generic page scan adapter.',
         new Date().toISOString(),
       ]
     );
+    clearReadThroughCache('sql:active_platforms');
 
     return sendSuccess(res, await getActivePlatformsFromDb(), 201);
   })
@@ -780,6 +846,7 @@ adminRouter.put(
         [zoneKey, cfg?.enabled ? 1 : 0, Number(cfg?.cooldownMinutes || 20), JSON.stringify(cfg), now]
       );
     }
+    clearReadThroughCache('sql:ad_waterfall_map');
 
     await writeSecurityAuditLog(
       'AD_WATERFALL_UPDATED',
@@ -804,6 +871,7 @@ adminRouter.put(
        ${odkuTail(['setting_json', 'updated_at'])}`,
       ['global', JSON.stringify(next), new Date().toISOString()]
     );
+    clearReadThroughCache('sql:system_settings_global');
     return sendSuccess(res, next);
   })
 );
@@ -812,17 +880,7 @@ adminRouter.get(
   '/cookies',
   asyncHandler(async (_req, res) => {
     const rows = await sqlQuery('SELECT * FROM encrypted_cookies ORDER BY updated_at DESC');
-    return sendSuccess(
-      res,
-      rows.map((r) => ({
-        id: r.id,
-        platformId: r.platform_id,
-        label: r.platform_label,
-        maskedPreview: r.masked_preview,
-        status: r.status,
-        updatedAt: r.updated_at,
-      }))
-    );
+    return sendSuccess(res, rows.map(mapCookieRow));
   })
 );
 
@@ -848,20 +906,10 @@ adminRouter.post(
        VALUES (?, ?, ?, ?, ?, ?, ?, 'Active (AES-256-GCM Encrypted)', ?)`,
       [id, label, platformId, enc.ivHex, enc.authTagHex, enc.ciphertextHex, enc.maskedPreview, new Date().toISOString()]
     );
+    clearReadThroughCache('analysis:');
 
     const rows = await sqlQuery('SELECT * FROM encrypted_cookies ORDER BY updated_at DESC');
-    return sendSuccess(
-      res,
-      rows.map((r) => ({
-        id: r.id,
-        platformId: r.platform_id,
-        label: r.platform_label,
-        maskedPreview: r.masked_preview,
-        status: r.status,
-        updatedAt: r.updated_at,
-      })),
-      201
-    );
+    return sendSuccess(res, rows.map(mapCookieRow), 201);
   })
 );
 
@@ -869,8 +917,9 @@ adminRouter.delete(
   '/cookies/:id',
   asyncHandler(async (req, res) => {
     await sqlQuery('DELETE FROM encrypted_cookies WHERE id = ?', [req.params.id]);
+    clearReadThroughCache('analysis:');
     const rows = await sqlQuery('SELECT * FROM encrypted_cookies ORDER BY updated_at DESC');
-    return sendSuccess(res, rows);
+    return sendSuccess(res, rows.map(mapCookieRow));
   })
 );
 
@@ -911,6 +960,7 @@ adminRouter.post(
   '/system/reset-platforms',
   asyncHandler(async (req, res) => {
     const result = await resetPlatformsToCanonical();
+    clearReadThroughCache('sql:active_platforms');
     await writeSecurityAuditLog(
       'DB_PLATFORMS_RESET',
       req.clientIp,
@@ -925,6 +975,8 @@ adminRouter.post(
   '/system/reset-database',
   asyncHandler(async (req, res) => {
     const result = await resetDatabaseToFactory();
+    clearReadThroughCache();
+    revokeAllAdminTokens();
     await writeSecurityAuditLog(
       'DB_FACTORY_RESET',
       req.clientIp,

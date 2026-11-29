@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # UltraDownloader Backend — v10.1.0
 
 Pure Node.js + Express backend for UltraDownloader (universal video
@@ -95,6 +94,3 @@ tables exist but are empty — so the master admin is recreated from
   `/api/` to `127.0.0.1:4000`.
 - `ecosystem.config.cjs` runs the app as `ultradownloader-backend` under PM2.
 - Never commit `.env` (see `.gitignore`); `.env.example` holds placeholders only.
-=======
-# backend-test-
->>>>>>> a4e4c7cd9852a87cc468dd619f7d691c2f4c50bd

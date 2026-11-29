@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import { AppError } from '../utils/errors.js';
-import { normalizeCommonMirrorTypos, fetchSafeOutbound } from '../security/antiSsrfGuard.js';
+import {
+  normalizeCommonMirrorTypos,
+  fetchSafeOutbound,
+  isHostnameMatch,
+} from '../security/antiSsrfGuard.js';
 import { recordRxBytes, runtimeEnginePreferences } from './trafficEngine.js';
 
 // ============================================================================
@@ -62,10 +66,20 @@ export const ALL_TERABOX_MIRROR_DOMAINS = [
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+const NORMALIZED_TERABOX_ROOT_DOMAINS = Array.from(
+  new Set(ALL_TERABOX_MIRROR_DOMAINS.map((d) => d.replace(/^(?:www|ww|dm)\./i, '').toLowerCase()))
+);
+
 export function isTeraboxEcosystemUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
-  const healed = normalizeCommonMirrorTypos(rawUrl).toLowerCase();
-  return ALL_TERABOX_MIRROR_DOMAINS.some((d) => healed.includes(d));
+  const healed = normalizeCommonMirrorTypos(rawUrl).trim();
+  let host = '';
+  try {
+    host = new URL(/^https?:\/\//i.test(healed) ? healed : `https://${healed}`).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return NORMALIZED_TERABOX_ROOT_DOMAINS.some((domain) => isHostnameMatch(host, domain));
 }
 
 function extractSurlCodeFromString(str) {
@@ -112,10 +126,15 @@ export async function resolveTeraboxTargetInfo(rawInputUrl) {
   }
 
   // 1. Check query parameter wrapper first (e.g. https://iteraplay.com/?url=https://terabox.app/s/...)
-  for (const [, val] of parsed.searchParams.entries()) {
-    if (val && (isTeraboxEcosystemUrl(val) || val.includes('/s/') || val.includes('surl='))) {
-      const inner = extractSurlCodeFromString(val);
-      if (inner) return { ...inner, fsIdHint: parsed.searchParams.get('fs_id') || '' };
+  const isIteraplayHost =
+    isHostnameMatch(parsed.hostname, 'iteraplay.com') ||
+    isHostnameMatch(parsed.hostname, 'iteraplayvideo.com');
+  if (!isIteraplayHost || runtimeEnginePreferences.autoUnwrapIteraplay) {
+    for (const [, val] of parsed.searchParams.entries()) {
+      if (val && (isTeraboxEcosystemUrl(val) || val.includes('/s/') || val.includes('surl='))) {
+        const inner = extractSurlCodeFromString(val);
+        if (inner) return { ...inner, fsIdHint: parsed.searchParams.get('fs_id') || '' };
+      }
     }
   }
 
@@ -354,24 +373,41 @@ export async function discoverFullTeraboxSuperChunks(session, fsId, preferredQua
 
     parseLines(firstText);
 
-    // Fire 10 fast parallel probes to reveal all _1_ts, _2_ts, _3_ts... super-chunks across long movies!
-    await Promise.all(
-      Array.from({ length: 10 }, (_, idx) =>
-        fetchSafeOutbound(`${streamEndpoint}&start=${idx * 30}`, {
-          headers: {
-            'User-Agent': UA,
-            Referer: `${host}/`,
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-          },
-          signal: AbortSignal.timeout(9000),
-        })
-          .then((r) => r.text())
-          .then((txt) => {
-            if (txt.includes('#EXTM3U')) parseLines(txt);
+    // Dynamically probe super-chunks in waves of 8 parallel offsets (every 30s)
+    // so long videos (> 4.5 minutes, up to 4 hours) are never truncated at 270s!
+    const WAVE_SIZE = 8;
+    const STEP_SECONDS = 30;
+    const MAX_SECONDS = 14400; // 4-hour safety cap
+    let cursorSec = STEP_SECONDS;
+    let emptyWaves = 0;
+
+    while (cursorSec <= MAX_SECONDS && emptyWaves < 2) {
+      const beforeCount = superChunks.size;
+      const offsets = [];
+      for (let i = 0; i < WAVE_SIZE && cursorSec <= MAX_SECONDS; i += 1) {
+        offsets.push(cursorSec);
+        cursorSec += STEP_SECONDS;
+      }
+      await Promise.all(
+        offsets.map((sec) =>
+          fetchSafeOutbound(`${streamEndpoint}&start=${sec}`, {
+            headers: {
+              'User-Agent': UA,
+              Referer: `${host}/`,
+              ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            },
+            signal: AbortSignal.timeout(9000),
           })
-          .catch(() => {})
-      )
-    );
+            .then((r) => r.text())
+            .then((txt) => {
+              if (txt.includes('#EXTM3U')) parseLines(txt);
+            })
+            .catch(() => {})
+        )
+      );
+      if (superChunks.size === beforeCount) emptyWaves += 1;
+      else emptyWaves = 0;
+    }
 
     if (superChunks.size > 0) break;
   }
@@ -596,6 +632,10 @@ async function getTeraboxDirectByteMap(sourceUrl, fsIdHint, quality) {
     totalBytes: virtualOffset,
     segments,
   };
+  if (teraboxDirectPlanCache.size >= 200) {
+    const oldestKey = teraboxDirectPlanCache.keys().next().value;
+    teraboxDirectPlanCache.delete(oldestKey);
+  }
   teraboxDirectPlanCache.set(cacheKey, { createdAt: Date.now(), plan });
   return plan;
 }
@@ -620,6 +660,7 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
 
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Type', 'video/mp2t');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Disposition',
     `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(requestedName)}`
@@ -631,14 +672,24 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
   let reqEnd = Math.max(0, totalSize - 1);
 
   if (req.headers.range && totalSize > 0) {
-    const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range);
-    if (!m) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range).trim());
+    if (!m || (!m[1] && !m[2])) {
       res.setHeader('Content-Range', `bytes */${totalSize}`);
       return res.status(416).end();
     }
-    reqStart = m[1] ? parseInt(m[1], 10) : 0;
-    reqEnd = m[2] ? Math.min(totalSize - 1, parseInt(m[2], 10)) : totalSize - 1;
-    if (reqStart >= totalSize || reqStart > reqEnd) {
+    if (!m[1] && m[2]) {
+      const suffix = parseInt(m[2], 10);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        return res.status(416).end();
+      }
+      reqStart = Math.max(0, totalSize - suffix);
+      reqEnd = totalSize - 1;
+    } else {
+      reqStart = parseInt(m[1], 10);
+      reqEnd = m[2] ? Math.min(totalSize - 1, parseInt(m[2], 10)) : totalSize - 1;
+    }
+    if (Number.isNaN(reqStart) || Number.isNaN(reqEnd) || reqStart >= totalSize || reqStart > reqEnd) {
       res.setHeader('Content-Range', `bytes */${totalSize}`);
       return res.status(416).end();
     }
@@ -655,7 +706,9 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
   }
 
   const ac = new AbortController();
-  req.on('close', () => ac.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
 
   for (const seg of plan.segments) {
     if (ac.signal.aborted || res.writableEnded) break;
@@ -708,90 +761,117 @@ export async function downloadTeraboxFullVideoTurbo({
   const startedAt = Date.now();
   let downloadedBytes = 0;
 
-  // Build sub-slice tasks across up to 16 parallel HTTP connections (True IDM Multi-Socket Engine!)
-  const PARALLEL_SOCKETS = runtimeEnginePreferences.idmConnections || 16;
-  const tasks = [];
+  // Check whether every chunk has a known byte length so we can write directly
+  // at exact disk offsets in parallel (constant RAM — no full-file buffering!).
+  const allSizesKnown = chunks.every((ch) => Number(ch.sizeBytes) > 0);
+  const PARALLEL_SOCKETS = Math.min(16, Math.max(1, runtimeEnginePreferences.idmConnections || 16));
+  const outHandle = await fs.open(outputPath, 'w');
 
-  for (const ch of chunks) {
-    if (ch.sizeBytes > 1_500_000) {
-      const sliceSize = Math.ceil(ch.sizeBytes / Math.min(8, PARALLEL_SOCKETS));
-      let offset = 0;
-      let partIdx = 0;
-      while (offset < ch.sizeBytes) {
-        const end = Math.min(ch.sizeBytes - 1, offset + sliceSize - 1);
-        const len = end - offset + 1;
-        const sliceUrl = ch.fullUrl
-          .replace(/len=\d+/, `len=${len}`)
-          .replace(/range=\d+-\d+/, `range=${offset}-${end}`);
-        tasks.push({
-          order: ch.index * 1000 + partIdx,
-          url: sliceUrl,
-          expectedLen: len,
-          referer: `${session.host}/`,
-        });
-        offset = end + 1;
-        partIdx += 1;
-      }
-    } else {
-      tasks.push({
-        order: ch.index * 1000,
-        url: ch.fullUrl,
-        expectedLen: ch.sizeBytes,
-        referer: `${session.host}/`,
-      });
-    }
-  }
+  try {
+    if (allSizesKnown) {
+      const tasks = [];
+      let fileOffsetCursor = 0;
 
-  const buffersByOrder = new Map();
-  let cursor = 0;
-
-  async function worker() {
-    while (cursor < tasks.length) {
-      if (abortSignal?.aborted) throw new Error('Download paused or cancelled');
-      const idx = cursor++;
-      const t = tasks[idx];
-      let attempt = 0;
-      while (attempt < 4) {
-        try {
-          const r = await fetchSafeOutbound(t.url, {
-            headers: { 'User-Agent': UA, Referer: t.referer },
-            signal: abortSignal,
+      for (const ch of chunks) {
+        if (ch.sizeBytes > 1_500_000) {
+          const sliceSize = Math.ceil(ch.sizeBytes / Math.min(8, PARALLEL_SOCKETS));
+          let offset = 0;
+          while (offset < ch.sizeBytes) {
+            const end = Math.min(ch.sizeBytes - 1, offset + sliceSize - 1);
+            const len = end - offset + 1;
+            const sliceUrl = ch.fullUrl
+              .replace(/len=\d+/, `len=${len}`)
+              .replace(/range=\d+-\d+/, `range=${offset}-${end}`);
+            tasks.push({
+              url: sliceUrl,
+              fileOffset: fileOffsetCursor + offset,
+              expectedLen: len,
+              referer: `${session.host}/`,
+            });
+            offset = end + 1;
+          }
+        } else {
+          tasks.push({
+            url: ch.fullUrl,
+            fileOffset: fileOffsetCursor,
+            expectedLen: ch.sizeBytes,
+            referer: `${session.host}/`,
           });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const arrBuf = await r.arrayBuffer();
-          const buf = Buffer.from(arrBuf);
-          recordRxBytes(buf.length);
-          buffersByOrder.set(t.order, buf);
-          downloadedBytes += buf.length;
+        }
+        fileOffsetCursor += ch.sizeBytes;
+      }
 
-          const elapsedSec = Math.max(0.15, (Date.now() - startedAt) / 1000);
-          const speedBps = Math.round(downloadedBytes / elapsedSec);
-          const total = Math.max(totalStreamBytes, downloadedBytes);
-          const pct = Math.min(97, Math.round((downloadedBytes / total) * 100));
-          onProgress?.({ pct, downloadedBytes, totalBytes: total, speedBps });
-          break;
-        } catch (err) {
-          if (abortSignal?.aborted) throw err;
-          attempt += 1;
-          if (attempt >= 4) throw err;
-          await new Promise((res) => setTimeout(res, 350 * attempt));
+      let cursor = 0;
+      async function worker() {
+        while (cursor < tasks.length) {
+          if (abortSignal?.aborted) throw new Error('Download paused or cancelled');
+          const idx = cursor++;
+          const t = tasks[idx];
+          let attempt = 0;
+          while (attempt < 4) {
+            try {
+              const r = await fetchSafeOutbound(t.url, {
+                headers: { 'User-Agent': UA, Referer: t.referer },
+                signal: abortSignal,
+              });
+              if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+              let writePos = t.fileOffset;
+              let writtenForTask = 0;
+              for await (const rawChunk of r.body) {
+                if (abortSignal?.aborted) throw new Error('Download paused or cancelled');
+                const buf = Buffer.from(rawChunk);
+                const allowed = Math.min(buf.length, Math.max(0, t.expectedLen - writtenForTask));
+                if (allowed <= 0) break;
+                await outHandle.write(buf, 0, allowed, writePos);
+                writePos += allowed;
+                writtenForTask += allowed;
+                downloadedBytes += allowed;
+                recordRxBytes(allowed);
+              }
+              if (writtenForTask < t.expectedLen) {
+                throw new Error(`Short read (${writtenForTask}/${t.expectedLen})`);
+              }
+              const elapsedSec = Math.max(0.15, (Date.now() - startedAt) / 1000);
+              const speedBps = Math.round(downloadedBytes / elapsedSec);
+              const total = Math.max(totalStreamBytes, downloadedBytes);
+              const pct = Math.min(97, Math.round((downloadedBytes / total) * 100));
+              onProgress?.({ pct, downloadedBytes, totalBytes: total, speedBps });
+              break;
+            } catch (err) {
+              if (abortSignal?.aborted) throw err;
+              attempt += 1;
+              if (attempt >= 4) throw err;
+              await new Promise((res) => setTimeout(res, 350 * attempt));
+            }
+          }
         }
       }
-    }
-  }
 
-  await Promise.all(
-    Array.from({ length: Math.min(PARALLEL_SOCKETS, tasks.length) }, () => worker())
-  );
-
-  // Write ordered stream segments straight to outputPath (supports 10GB+ 4K Cloud Movies with 0 external .exe!)
-  const orderedKeys = Array.from(buffersByOrder.keys()).sort((a, b) => a - b);
-  const outHandle = await fs.open(outputPath, 'w');
-  try {
-    for (const k of orderedKeys) {
-      const segBuf = buffersByOrder.get(k);
-      if (segBuf) await outHandle.write(segBuf);
-      buffersByOrder.delete(k);
+      await Promise.all(
+        Array.from({ length: Math.min(PARALLEL_SOCKETS, tasks.length) }, () => worker())
+      );
+    } else {
+      // Unknown chunk sizes: stream each chunk sequentially straight to disk (zero RAM accumulation)
+      let writePos = 0;
+      for (const ch of chunks) {
+        if (abortSignal?.aborted) throw new Error('Download paused or cancelled');
+        const r = await fetchSafeOutbound(ch.fullUrl, {
+          headers: { 'User-Agent': UA, Referer: `${session.host}/` },
+          signal: abortSignal,
+        });
+        if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+        for await (const rawChunk of r.body) {
+          if (abortSignal?.aborted) throw new Error('Download paused or cancelled');
+          const buf = Buffer.from(rawChunk);
+          await outHandle.write(buf, 0, buf.length, writePos);
+          writePos += buf.length;
+          downloadedBytes += buf.length;
+          recordRxBytes(buf.length);
+          const elapsedSec = Math.max(0.15, (Date.now() - startedAt) / 1000);
+          const speedBps = Math.round(downloadedBytes / elapsedSec);
+          onProgress?.({ pct: 70, downloadedBytes, totalBytes: downloadedBytes, speedBps });
+        }
+      }
     }
   } finally {
     await outHandle.close();

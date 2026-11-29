@@ -117,7 +117,37 @@ async function fetchPage(pageUrl, userAgent, cookieHeader) {
   throw new AppError(502, 'TOO_MANY_REDIRECTS', 'Page redirected too many times (max 5 hops).');
 }
 
-function extractMeta(html) {
+const MAX_HTML_SNIFF_BYTES = 5 * 1024 * 1024; // 5 MiB cap for HTML page sniffing
+
+async function readBoundedText(res, maxBytes = MAX_HTML_SNIFF_BYTES) {
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > maxBytes) {
+    await res.body?.cancel?.().catch(() => {});
+    return '';
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        chunks.push(value.subarray(0, Math.max(0, value.byteLength - (total - maxBytes))));
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+}
+
+function extractMeta(html, pageUrl) {
   const pick = (patterns) => {
     for (const re of patterns) {
       const m = re.exec(html);
@@ -141,7 +171,10 @@ function extractMeta(html) {
       /name=["']twitter:image["'][^>]*content=["']([^"']+)["']/i,
     ]) || '';
 
-  return { pageTitle: decodeEscapes(title).replace(/\s+/g, ' ').trim(), pageThumb: normalizeCandidate(thumb, 'https://example.com') };
+  return {
+    pageTitle: decodeEscapes(title).replace(/\s+/g, ' ').trim(),
+    pageThumb: normalizeCandidate(thumb, pageUrl),
+  };
 }
 
 /**
@@ -161,6 +194,7 @@ export async function sniffEmbeddedStreamFromWebPage(pageUrl, cookieHeader = '')
   // The URL may itself be an extension-less media file (CDN / stream host).
   const contentType = String(res.headers.get('content-type') || '').toLowerCase();
   if (contentType.startsWith('video/') || contentType.startsWith('audio/')) {
+    await res.body?.cancel?.().catch(() => {});
     return {
       kind: 'direct_media',
       targetUrl: pageUrl,
@@ -169,9 +203,12 @@ export async function sniffEmbeddedStreamFromWebPage(pageUrl, cookieHeader = '')
     };
   }
 
-  if (!res.ok) return null;
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {});
+    return null;
+  }
 
-  let html = await res.text();
+  let html = await readBoundedText(res);
   if (!html || html.length < 32) return null;
 
   // Retry once with a mobile UA when the desktop page looks like a JS shell.
@@ -179,8 +216,10 @@ export async function sniffEmbeddedStreamFromWebPage(pageUrl, cookieHeader = '')
     try {
       const mobile = await fetchPage(pageUrl, MOBILE_UA, cookieHeader);
       if (mobile.ok) {
-        const mobileHtml = await mobile.text();
+        const mobileHtml = await readBoundedText(mobile);
         if (mobileHtml.length > html.length) html = mobileHtml;
+      } else {
+        await mobile.body?.cancel?.().catch(() => {});
       }
     } catch {
       /* keep desktop html */
@@ -188,7 +227,7 @@ export async function sniffEmbeddedStreamFromWebPage(pageUrl, cookieHeader = '')
   }
 
   const normalizedHtml = decodeEscapes(html);
-  const { pageTitle, pageThumb } = extractMeta(normalizedHtml);
+  const { pageTitle, pageThumb } = extractMeta(normalizedHtml, pageUrl);
 
   // 1. TeraBox / cloud mirror share link embedded in the post body
   const tbMatch =

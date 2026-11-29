@@ -27,10 +27,19 @@ const DRM_SUBSCRIPTION_DOMAINS = [
 ];
 
 const dohCache = new Map();
+const MAX_DOH_CACHE_SIZE = 500;
+
+export function isHostnameMatch(hostname, domain) {
+  const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  const d = String(domain || '').toLowerCase().replace(/^\*?\./, '').replace(/\.$/, '');
+  if (!h || !d) return false;
+  return h === d || h.endsWith(`.${d}`);
+}
 
 export async function resolvePublicIpViaDoH(hostname) {
+  const now = Date.now();
   const cached = dohCache.get(hostname);
-  if (cached && cached.exp > Date.now()) return cached.ips;
+  if (cached && cached.exp > now) return cached.ips;
 
   const endpoints =
     runtimeEnginePreferences.dohProvider === 'google'
@@ -55,7 +64,15 @@ export async function resolvePublicIpViaDoH(hostname) {
         .filter((a) => a.type === 1 && net.isIPv4(a.data))
         .map((a) => a.data);
       if (ips.length > 0) {
-        dohCache.set(hostname, { ips, exp: Date.now() + 10 * 60 * 1000 });
+        if (dohCache.size >= MAX_DOH_CACHE_SIZE) {
+          for (const [k, v] of dohCache.entries()) {
+            if (v.exp <= now || dohCache.size >= MAX_DOH_CACHE_SIZE) {
+              dohCache.delete(k);
+              if (dohCache.size < MAX_DOH_CACHE_SIZE) break;
+            }
+          }
+        }
+        dohCache.set(hostname, { ips, exp: now + 10 * 60 * 1000 });
         return ips;
       }
     } catch {
@@ -73,16 +90,23 @@ export function isPrivateOrReservedIp(ip) {
     return isPrivateOrReservedIp(clean.slice(7));
   }
 
+  // IPv4-compatible IPv6 (e.g., ::127.0.0.1)
+  if (clean.startsWith('::') && net.isIPv4(clean.slice(2))) {
+    return isPrivateOrReservedIp(clean.slice(2));
+  }
+
   if (net.isIPv4(clean)) {
     const parts = clean.split('.').map(Number);
-    const [a, b] = parts;
+    const [a, b, c] = parts;
     if (a === 0) return true;
     if (a === 10) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && c === 0) return true;
     if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
     if (a >= 224) return true;
     return false;
   }
@@ -90,9 +114,18 @@ export function isPrivateOrReservedIp(ip) {
   if (net.isIPv6(clean)) {
     if (clean === '::' || clean === '::1') return true;
     if (clean.startsWith('fc') || clean.startsWith('fd')) return true;
-    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) {
+    if (
+      clean.startsWith('fe8') ||
+      clean.startsWith('fe9') ||
+      clean.startsWith('fea') ||
+      clean.startsWith('feb')
+    ) {
       return true;
     }
+    if (clean.startsWith('ff')) return true; // Multicast
+    if (clean.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix
+    if (clean.startsWith('100::') || clean.startsWith('0100::')) return true; // Discard prefix
+    if (clean.startsWith('2001:db8:') || clean.startsWith('2001:0db8:')) return true; // Documentation
     return false;
   }
 
@@ -132,7 +165,7 @@ export function validateSafeExternalUrlSync(rawUrl) {
     throw new AppError(400, 'SSRF_BLOCKED', 'Embedded credentials inside URLs are blocked for security.');
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
   if (FORBIDDEN_HOSTNAMES.has(host) || host.endsWith('.localhost') || host.endsWith('.internal')) {
     throw new AppError(
       403,
@@ -150,7 +183,7 @@ export function validateSafeExternalUrlSync(rawUrl) {
     );
   }
 
-  if (DRM_SUBSCRIPTION_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))) {
+  if (DRM_SUBSCRIPTION_DOMAINS.some((domain) => isHostnameMatch(host, domain))) {
     throw new AppError(
       422,
       'DRM_PROTECTED',
@@ -161,8 +194,7 @@ export function validateSafeExternalUrlSync(rawUrl) {
   return parsed;
 }
 
-// Asynchronous Layer-2 DNS-Rebinding Guard WITH Encrypted DoH Verification
-// (Prevents false SSRF errors when Pakistani ISPs poison blocked adult/movie domains to 127.0.0.1!)
+// Asynchronous Layer-2 DNS-Rebinding Guard
 export async function assertSafeOutboundUrl(rawUrl, { performDnsCheck = false } = {}) {
   const parsed = validateSafeExternalUrlSync(rawUrl);
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
@@ -172,11 +204,6 @@ export async function assertSafeOutboundUrl(rawUrl, { performDnsCheck = false } 
       const records = await dns.lookup(bareHost, { all: true });
       const hasPrivate = records.some((rec) => isPrivateOrReservedIp(rec.address));
       if (hasPrivate) {
-        // SECURITY FIX: a host that resolves to a private/internal IP on the
-        // local resolver is BLOCKED even if a DoH lookup claims it is public.
-        // DoH answers must never override a private local resolution — that
-        // is exactly the DNS-rebinding hole an attacker needs. (DoH is still
-        // used elsewhere for diagnostics, never as an SSRF allow-list.)
         throw new AppError(
           403,
           'SSRF_BLOCKED',
@@ -194,9 +221,7 @@ export async function assertSafeOutboundUrl(rawUrl, { performDnsCheck = false } 
 // ============================================================================
 // SAFE OUTBOUND FETCH — manual redirect following (max 5 hops), re-validating
 // EVERY hop with assertSafeOutboundUrl (protocol + forbidden hosts + DNS
-// rebinding check). Never use fetch(..., { redirect: 'follow' }) for a
-// user-supplied or upstream-derived URL: the runtime would silently follow a
-// redirect to a private/internal address.
+// rebinding check). Never uses fetch(..., { redirect: 'follow' }).
 // ============================================================================
 export const MAX_OUTBOUND_REDIRECTS = 5;
 export const DEFAULT_OUTBOUND_TIMEOUT_MS = 25000;
@@ -211,7 +236,7 @@ export async function fetchSafeOutbound(rawUrl, init = {}) {
     try {
       res = await fetch(parsed.toString(), { ...fetchInit, redirect: 'manual', signal });
     } catch (err) {
-      if (err?.name === 'AbortError') {
+      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         throw new AppError(504, 'UPSTREAM_TIMEOUT', 'Upstream request timed out.');
       }
       throw err;
@@ -223,7 +248,6 @@ export async function fetchSafeOutbound(rawUrl, init = {}) {
         await res.body?.cancel?.().catch(() => {});
         throw new AppError(502, 'TOO_MANY_REDIRECTS', 'Upstream redirected too many times (max 5 hops).');
       }
-      // 303, and 301/302 after POST, become a GET without a body.
       const method = String(fetchInit.method || 'GET').toUpperCase();
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
         delete fetchInit.body;

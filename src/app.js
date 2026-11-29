@@ -15,9 +15,11 @@ import { logger } from './utils/logger.js';
 
 export function createBackendApp() {
   const app = express();
-  app.set('trust proxy', 1);
+  // Default 'loopback' trusts local reverse proxy (nginx on 127.0.0.1) while
+  // blocking forged X-Forwarded-For headers from untrusted remote peers.
+  app.set('trust proxy', ENV.TRUST_PROXY);
 
-  // Measure real-time RX (Receive) & TX (Send) bandwidth + latency on every socket chunk!
+  // Measure real-time RX (Receive) & TX (Send) bandwidth + latency!
   app.use(trackBackendTxRxMiddleware);
 
   app.use(
@@ -31,8 +33,6 @@ export function createBackendApp() {
     cors({
       origin: (origin, cb) => {
         if (!origin) return cb(null, true);
-        // Exact-origin match only: a substring test (e.g. /localhost/) would
-        // also match attacker origins such as https://localhost.evil.com.
         let originHost = '';
         try {
           originHost = new URL(origin).hostname.toLowerCase();
@@ -40,11 +40,11 @@ export function createBackendApp() {
           originHost = '';
         }
         const isLocalhostOrigin =
-          originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '::1';
+          !ENV.IS_PROD &&
+          (originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '::1');
         const allowed =
-          ENV.CORS_ORIGINS.some((o) => origin === o || origin.startsWith(`${o}/`)) ||
+          ENV.CORS_ORIGINS.some((o) => origin === o) ||
           isLocalhostOrigin ||
-          // Preview sandboxes (*.e2b.app) are a development convenience only.
           (!ENV.IS_PROD && originHost.endsWith('.e2b.app'));
         return cb(null, allowed);
       },
@@ -53,7 +53,7 @@ export function createBackendApp() {
     })
   );
 
-  // Skip gzip on SSE & binary MP4/HLS streams so zero CPU overhead bottlenecks 100 MB/s+ streaming!
+  // Skip gzip on SSE & binary MP4/HLS streams so zero CPU overhead bottlenecks streaming!
   app.use(
     compression({
       filter: (req, res) => {
@@ -82,6 +82,25 @@ export function createBackendApp() {
     skip: () => ENV.NODE_ENV === 'test',
   });
   app.use('/api/v1', publicApiLimiter);
+
+  // Dedicated brute-force protection on public auth endpoints
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => ENV.NODE_ENV === 'test',
+    message: {
+      success: false,
+      error: {
+        code: 'TOO_MANY_AUTH_ATTEMPTS',
+        message: 'Too many authentication attempts. Please try again in 15 minutes.',
+        details: {},
+      },
+    },
+  });
+  app.use('/api/v1/auth/login', authLimiter);
+  app.use('/api/v1/auth/register', authLimiter);
 
   app.use('/', seoSitemapRouter);
   app.use('/api/v1', publicRouter);

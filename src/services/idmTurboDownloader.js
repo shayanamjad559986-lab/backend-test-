@@ -3,8 +3,9 @@ import fsSync from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { execSync, spawn } from 'node:child_process';
+import path from 'node:path';
 import { recordRxBytes, runtimeEnginePreferences } from './trafficEngine.js';
-import { validateSafeExternalUrlSync } from '../security/antiSsrfGuard.js';
+import { assertSafeOutboundUrl, isHostnameMatch } from '../security/antiSsrfGuard.js';
 
 export const CHROME_DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -13,10 +14,18 @@ export const YT_IOS_UA =
 export const YT_ANDROID_UA =
   'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
 
+function isGoogleVideoUrl(rawUrl = '') {
+  try {
+    return isHostnameMatch(new URL(String(rawUrl)).hostname, 'googlevideo.com');
+  } catch {
+    return false;
+  }
+}
+
 // Automatically select the exact upstream User-Agent required by CDN signed URLs
 export function selectOptimalUpstreamUserAgent(targetUrl = '') {
   const s = String(targetUrl || '');
-  if (s.includes('googlevideo.com')) {
+  if (isGoogleVideoUrl(s)) {
     if (/[?&]c=IOS(&|$)/i.test(s)) return YT_IOS_UA;
     if (/[?&]c=ANDROID(&|$)/i.test(s)) return YT_ANDROID_UA;
   }
@@ -40,24 +49,18 @@ const fastHttpsAgent = new https.Agent({
   timeout: 45000,
 });
 
-function openRawRangeStream(targetUrl, extraHeaders = {}, abortSignal, redirectsLeft = 6) {
+async function openRawRangeStream(targetUrl, extraHeaders = {}, abortSignal, redirectsLeft = 6) {
+  if (abortSignal?.aborted) {
+    throw new Error('Download paused or cancelled');
+  }
+  if (redirectsLeft <= 0) {
+    throw new Error('Too many HTTP redirects on media stream');
+  }
+
+  // Full SSRF + DNS check on the initial URL AND every redirect hop
+  const parsed = await assertSafeOutboundUrl(targetUrl, { performDnsCheck: true });
+
   return new Promise((resolve, reject) => {
-    if (abortSignal?.aborted) {
-      return reject(new Error('Download paused or cancelled'));
-    }
-    if (redirectsLeft <= 0) {
-      return reject(new Error('Too many HTTP redirects on media stream'));
-    }
-
-    let parsed;
-    try {
-      // SSRF check on the initial URL and on EVERY redirect hop (this
-      // function recurses per hop): private/loopback/metadata targets die here.
-      parsed = validateSafeExternalUrlSync(targetUrl);
-    } catch (err) {
-      return reject(new Error(err.message || `Invalid stream URL: ${targetUrl}`));
-    }
-
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
     const req = transport.get(
@@ -129,7 +132,7 @@ export async function downloadParallelIdmRangeStream({
   threads = runtimeEnginePreferences.idmConnections || 32,
   onProgress,
 }) {
-  const baseHeaders = referer && !String(url).includes('googlevideo.com') ? { Referer: referer } : {};
+  const baseHeaders = referer && !isGoogleVideoUrl(url) ? { Referer: referer } : {};
   const { req: probeReq, res: probeRes, finalUrl } = await openRawRangeStream(
     url,
     { ...baseHeaders, Range: 'bytes=0-0' },
@@ -259,9 +262,11 @@ export async function downloadParallelIdmRangeStream({
               },
               abortSignal
             );
-            if (partRes.statusCode !== 206 && partRes.statusCode !== 200) {
+            // Strictly require 206 Partial Content so a server that ignores Range
+            // cannot overwrite non-zero file offsets with bytes from offset 0.
+            if (partRes.statusCode !== 206) {
               partRes.resume();
-              throw new Error(`Range HTTP ${partRes.statusCode}`);
+              throw new Error(`Expected HTTP 206 Partial Content, got HTTP ${partRes.statusCode}`);
             }
 
             for await (const rawChunk of partRes) {
@@ -301,6 +306,11 @@ export async function downloadParallelIdmRangeStream({
               writeCursor = slabStartOffset + filled;
               filled = 0;
             }
+            if (writeCursor <= part.end) {
+              throw new Error(
+                `Incomplete range read on part ${part.index} (${writeCursor - part.start}/${part.end - part.start + 1} bytes)`
+              );
+            }
             break;
           } catch (err) {
             if (filled > 0) {
@@ -329,13 +339,15 @@ export async function downloadParallelIdmRangeStream({
 let cachedWinIdmRegistryPath = undefined;
 
 export function findLocalWindowsIdmBinary() {
-  if (
-    runtimeEnginePreferences.customWindowsIdmPath &&
-    fsSync.existsSync(runtimeEnginePreferences.customWindowsIdmPath)
-  ) {
-    return runtimeEnginePreferences.customWindowsIdmPath;
-  }
   if (process.platform !== 'win32') return null;
+
+  if (runtimeEnginePreferences.customWindowsIdmPath) {
+    const customPath = String(runtimeEnginePreferences.customWindowsIdmPath).trim();
+    const baseName = path.win32.basename(customPath).toLowerCase();
+    if (baseName === 'idman.exe' && fsSync.existsSync(customPath)) {
+      return customPath;
+    }
+  }
 
   if (cachedWinIdmRegistryPath === undefined) {
     cachedWinIdmRegistryPath = '';
@@ -404,6 +416,10 @@ export function triggerLocalWindowsIdmDownload(directDownloadUrl, fileName) {
   }
 }
 
+function stripEf2ControlChars(value) {
+  return String(value || '').replace(/[\r\n\u0000]/g, '').trim();
+}
+
 export function buildIdmEf2FileContent({
   directUrl,
   downloadUrl,
@@ -411,9 +427,9 @@ export function buildIdmEf2FileContent({
   referer = '',
   userAgent = '',
 }) {
-  const url = directUrl || downloadUrl;
-  const ref = refererUrl || referer;
-  const effectiveUa = userAgent || selectOptimalUpstreamUserAgent(url);
+  const url = stripEf2ControlChars(directUrl || downloadUrl);
+  const ref = stripEf2ControlChars(refererUrl || referer);
+  const effectiveUa = stripEf2ControlChars(userAgent || selectOptimalUpstreamUserAgent(url));
   return ['<', url, ref ? `referer: ${ref}` : '', `User-Agent: ${effectiveUa}`, '>', '']
     .filter(Boolean)
     .join('\r\n');

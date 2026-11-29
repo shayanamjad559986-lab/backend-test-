@@ -26,6 +26,7 @@ import {
   verifySecretHash,
   signUserAccessToken,
   encryptVaultSecret,
+  revokeToken,
 } from '../security/cryptoVault.js';
 import {
   validateSafeExternalUrlSync,
@@ -58,6 +59,7 @@ import {
   listDownloadJobsForUser,
   controlManagedDownloadJob,
   batchControlDownloadJobs,
+  clearCompletedJobsGlobally,
   checkAndRecordDailyDownload,
 } from '../services/downloadJobManager.js';
 import { pushOrUpdateVolatileCard, getAllVolatileCards } from '../services/liveCardBus.js';
@@ -257,7 +259,7 @@ publicRouter.post(
     } else if (action === 'flush_ram_cache') {
       clearedCacheEntries = clearReadThroughCache();
     } else if (action === 'clear_completed_jobs') {
-      await batchControlDownloadJobs(req.clientIp, 'delete_completed');
+      await clearCompletedJobsGlobally();
     } else if (action === 'factory_reset_settings') {
       const defaults = resetRuntimeEnginePreferences();
       await sqlQuery(
@@ -339,10 +341,14 @@ publicRouter.get(
     const activeWebsite =
       websites.find((w) => w.id === req.websiteProjectId) || websites[0];
 
+    const enabledPlatforms = allPlatforms.filter((p) => p.isEnabled !== false);
+    const contentMode = activeWebsite?.contentMode || 'clean_mainstream';
     const filteredPlatforms =
-      activeWebsite?.contentMode === 'adult_18_only'
-        ? allPlatforms.filter((p) => p.isAdult || p.category === 'cloud_terabox')
-        : allPlatforms;
+      contentMode === 'adult_18_only'
+        ? enabledPlatforms.filter((p) => p.isAdult || p.category === 'cloud_terabox')
+        : contentMode === 'clean_mainstream'
+        ? enabledPlatforms.filter((p) => !p.isAdult)
+        : enabledPlatforms;
 
     logAnalyticsEvent(req.websiteProjectId, 'app_visit', null, {});
 
@@ -393,7 +399,12 @@ publicRouter.post(
     );
 
     const token = signUserAccessToken(user);
-    res.cookie('ud_user_jwt', token, { httpOnly: true, sameSite: 'lax', path: '/' });
+    res.cookie('ud_user_jwt', token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: ENV.IS_PROD,
+      path: '/',
+    });
     return sendSuccess(res, { userAccessToken: token, user }, 201);
   })
 );
@@ -416,7 +427,12 @@ publicRouter.post(
       dailyQuota: Number(row.daily_quota),
     };
     const token = signUserAccessToken(user);
-    res.cookie('ud_user_jwt', token, { httpOnly: true, sameSite: 'lax', path: '/' });
+    res.cookie('ud_user_jwt', token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: ENV.IS_PROD,
+      path: '/',
+    });
     return sendSuccess(res, { userAccessToken: token, user });
   })
 );
@@ -440,8 +456,14 @@ publicRouter.get(
   })
 );
 
-publicRouter.post('/auth/logout', (_req, res) => {
-  res.clearCookie('ud_user_jwt', { path: '/' });
+publicRouter.post('/auth/logout', (req, res) => {
+  if (req.userToken) revokeToken(req.userToken);
+  res.clearCookie('ud_user_jwt', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: ENV.IS_PROD,
+    path: '/',
+  });
   return sendSuccess(res, { loggedOut: true });
 });
 
@@ -474,13 +496,23 @@ publicRouter.post(
   asyncHandler(async (req, res) => {
     const url = String(req.body?.url || '').trim();
     if (!url) throw new AppError(400, 'VALIDATION_ERROR', 'Video URL is required.');
+    validateSafeExternalUrlSync(url);
+
+    const rawThumb = String(req.body?.thumbnailUrl || '').trim();
+    const safeThumb =
+      !rawThumb || rawThumb.startsWith('/api/v1/') || /^https?:\/\//i.test(rawThumb)
+        ? rawThumb
+        : '';
 
     const existing = await sqlQuery(
       'SELECT id FROM user_favorites WHERE user_id = ? AND video_url = ?',
       [req.user.sub, url]
     );
     if (existing[0]) {
-      await sqlQuery('DELETE FROM user_favorites WHERE id = ?', [existing[0].id]);
+      await sqlQuery('DELETE FROM user_favorites WHERE id = ? AND user_id = ?', [
+        existing[0].id,
+        req.user.sub,
+      ]);
     } else {
       await sqlQuery(
         `INSERT INTO user_favorites (id, user_id, video_url, title, thumbnail_url, platform_id, duration_text, created_at)
@@ -489,10 +521,10 @@ publicRouter.post(
           `fav-${uuidv4().slice(0, 8)}`,
           req.user.sub,
           url,
-          String(req.body?.title || 'Saved Video'),
-          String(req.body?.thumbnailUrl || ''),
-          String(req.body?.platformId || 'youtube'),
-          String(req.body?.durationText || ''),
+          String(req.body?.title || 'Saved Video').slice(0, 255),
+          safeThumb.slice(0, 1024),
+          String(req.body?.platformId || 'youtube').slice(0, 64),
+          String(req.body?.durationText || '').slice(0, 64),
           new Date().toISOString(),
         ]
       );
@@ -849,10 +881,20 @@ publicRouter.post(
     }
     // Daily limit applies to direct IDM sends too (guest = per-IP, user = per-account).
     await checkAndRecordDailyDownload({ userId: req.user?.sub || req.user?.id || null, requesterIp: req.clientIp });
-    // SSRF: absolute targets must be public http(s); relative same-origin
-    // /api/v1/stream/... paths are our own backend, not an outbound fetch.
-    // No IDMan spawn ever happens for a non-http(s) target (assert throws first).
-    if (!rawTarget.startsWith('/')) {
+    // SSRF & open-redirect protection: relative targets must stay strictly under
+    // our own /api/v1/{stream,files}/ endpoints (never protocol-relative //evil.com).
+    if (rawTarget.startsWith('/')) {
+      if (
+        rawTarget.startsWith('//') ||
+        (!rawTarget.startsWith('/api/v1/stream/') && !rawTarget.startsWith('/api/v1/files/'))
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_URL',
+          'Relative download target must point to /api/v1/stream/ or /api/v1/files/.'
+        );
+      }
+    } else {
       await assertSafeOutboundUrl(rawTarget, { performDnsCheck: true });
     }
     const cleanName =
@@ -916,8 +958,10 @@ publicRouter.delete(
 
 publicRouter.get(
   '/downloads/:id/file',
+  requireRegisteredUser,
   asyncHandler(async (req, res) => {
-    const rawJob = await getDownloadJobRawRow(req.params.id);
+    const userId = req.user.sub || req.user.id;
+    const rawJob = await getDownloadJobRawRow(req.params.id, userId);
     if (rawJob.local_output_path) {
       const mimeMap = {
         mp4: 'video/mp4',
@@ -930,7 +974,12 @@ publicRouter.get(
       return streamLocalFileWithRange(req, res, rawJob.local_output_path, mime, rawJob.file_name);
     }
     if (rawJob.stream_url) {
-      return res.redirect(302, rawJob.stream_url);
+      const sUrl = String(rawJob.stream_url).trim();
+      if (sUrl.startsWith('/api/v1/stream/') && !sUrl.startsWith('//')) {
+        return res.redirect(302, sUrl);
+      }
+      await assertSafeOutboundUrl(sUrl, { performDnsCheck: true });
+      return res.redirect(302, sUrl);
     }
     throw new AppError(404, 'DOWNLOAD_NOT_FOUND', 'Stream target unavailable.');
   })
@@ -939,14 +988,17 @@ publicRouter.get(
 // 1-Click IDM `.ef2` Export File (Internet Download Manager Native Multi-Connection Import)
 publicRouter.get(
   '/downloads/:id/idm-export',
+  requireRegisteredUser,
   asyncHandler(async (req, res) => {
-    const rawJob = await getDownloadJobRawRow(req.params.id);
+    const userId = req.user.sub || req.user.id;
+    const rawJob = await getDownloadJobRawRow(req.params.id, userId);
     const origin = `${req.protocol}://${req.get('host')}`;
-    const targetUrl = rawJob.stream_url?.startsWith('/')
-      ? `${origin}${rawJob.stream_url}`
-      : /^https?:\/\//i.test(String(rawJob.stream_url || ''))
-      ? rawJob.stream_url
-      : `${origin}/api/v1/downloads/${rawJob.id}/file`;
+    const targetUrl =
+      rawJob.stream_url?.startsWith('/') && !rawJob.stream_url.startsWith('//')
+        ? `${origin}${rawJob.stream_url}`
+        : /^https?:\/\//i.test(String(rawJob.stream_url || ''))
+        ? rawJob.stream_url
+        : `${origin}/api/v1/downloads/${rawJob.id}/file`;
 
     const ef2Payload = generateIdmEf2Content({
       downloadUrl: targetUrl,
@@ -962,14 +1014,17 @@ publicRouter.get(
 // Direct Windows `IDMan.exe` Trigger Endpoint
 publicRouter.post(
   '/downloads/:id/open-in-idm',
+  requireRegisteredUser,
   asyncHandler(async (req, res) => {
-    const rawJob = await getDownloadJobRawRow(req.params.id);
+    const userId = req.user.sub || req.user.id;
+    const rawJob = await getDownloadJobRawRow(req.params.id, userId);
     const origin = `${req.protocol}://${req.get('host')}`;
-    const targetUrl = rawJob.stream_url?.startsWith('/')
-      ? `${origin}${rawJob.stream_url}`
-      : /^https?:\/\//i.test(String(rawJob.stream_url || ''))
-      ? rawJob.stream_url
-      : `${origin}/api/v1/downloads/${rawJob.id}/file`;
+    const targetUrl =
+      rawJob.stream_url?.startsWith('/') && !rawJob.stream_url.startsWith('//')
+        ? `${origin}${rawJob.stream_url}`
+        : /^https?:\/\//i.test(String(rawJob.stream_url || ''))
+        ? rawJob.stream_url
+        : `${origin}/api/v1/downloads/${rawJob.id}/file`;
 
     const result = triggerLocalWindowsIdmDownload(targetUrl, rawJob.file_name);
     return sendSuccess(res, {
@@ -1043,9 +1098,24 @@ publicRouter.post(
     const rawUrl = normalizeCommonMirrorTypos(String(req.body?.url || '').trim());
     validateSafeExternalUrlSync(rawUrl);
 
+    const rawStreamUrl = String(req.body?.streamUrl || '').trim();
+    let streamUrl = `/api/v1/stream/live-pipe?url=${encodeURIComponent(rawUrl)}`;
+    if (rawStreamUrl) {
+      if (rawStreamUrl.startsWith('/api/v1/stream/') && !rawStreamUrl.startsWith('//')) {
+        streamUrl = rawStreamUrl;
+      } else {
+        validateSafeExternalUrlSync(rawStreamUrl);
+        streamUrl = rawStreamUrl;
+      }
+    }
+
+    const rawThumb = String(req.body?.thumbnailUrl || '').trim();
+    const safeThumb =
+      !rawThumb || rawThumb.startsWith('/api/v1/') || /^https?:\/\//i.test(rawThumb)
+        ? rawThumb
+        : '';
+
     const shortCode = uuidv4().replace(/-/g, '').slice(0, 7);
-    const streamUrl =
-      req.body?.streamUrl || `/api/v1/stream/live-pipe?url=${encodeURIComponent(rawUrl)}`;
 
     await sqlQuery(
       `INSERT INTO share_links (short_code, source_url, title, platform_id, thumbnail_url, duration_text, stream_url, views, created_at)
@@ -1053,10 +1123,10 @@ publicRouter.post(
       [
         shortCode,
         rawUrl,
-        String(req.body?.title || rawUrl),
-        String(req.body?.platformId || 'youtube'),
-        String(req.body?.thumbnailUrl || ''),
-        String(req.body?.durationText || ''),
+        String(req.body?.title || rawUrl).slice(0, 500),
+        String(req.body?.platformId || 'youtube').slice(0, 64),
+        safeThumb.slice(0, 1024),
+        String(req.body?.durationText || '').slice(0, 64),
         streamUrl,
         new Date().toISOString(),
       ]
@@ -1077,8 +1147,9 @@ publicRouter.get(
     }
 
     const found = rows[0];
-    const nextViews = Number(found.views || 0) + 1;
-    await sqlQuery('UPDATE share_links SET views = ? WHERE short_code = ?', [nextViews, code]);
+    const prevViews = Number(found.views || 0);
+    await sqlQuery('UPDATE share_links SET views = views + 1 WHERE short_code = ?', [code]);
+    const nextViews = prevViews + 1;
     logAnalyticsEvent(req.websiteProjectId, 'share_visit', found.platform_id, { shortCode: code });
 
     return sendSuccess(res, {

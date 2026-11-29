@@ -15,21 +15,93 @@ const IS_PROD = RAW_NODE_ENV === 'production';
 
 // ---------------------------------------------------------------------------
 // SECRETS POLICY
-// - production: every secret MUST come from .env; a missing value aborts boot.
+// - production: every secret & master admin credential MUST come from .env
+//   with real non-placeholder values; missing, placeholder, or weak values
+//   abort boot immediately.
 // - development: nothing secret is hardcoded in this repository. Missing
 //   secrets are GENERATED for this process only (random, never written to
-//   disk, never logged). Restarting the backend therefore rotates them, which
-//   is the correct behaviour for throw-away development credentials.
+//   disk, never logged).
 // ---------------------------------------------------------------------------
 const RANDOM_HEX_SECRET = () => crypto.randomBytes(32).toString('hex');
 
+const PLACEHOLDER_RE =
+  /^(?:change_me|your_|replace_me|example|placeholder|default|secret|password|123456|000000|<.*>)/i;
+
+export function isPlaceholderValue(value) {
+  const s = String(value || '').trim();
+  if (!s) return true;
+  if (PLACEHOLDER_RE.test(s)) return true;
+  if (s.toUpperCase().includes('CHANGE_ME') || s.toUpperCase().includes('PLACEHOLDER')) return true;
+  return false;
+}
+
+export function validateProductionEnv(envMap = process.env) {
+  const errors = [];
+  const secretKeys = [
+    'JWT_ADMIN_SECRET',
+    'JWT_USER_SECRET',
+    'PADLOCK_TICKET_SECRET',
+    'AES_256_VAULT_KEY',
+  ];
+
+  for (const name of secretKeys) {
+    const val = String(envMap[name] || '').trim();
+    if (!val) {
+      errors.push(`Missing required environment variable: ${name}`);
+    } else if (isPlaceholderValue(val)) {
+      errors.push(`Placeholder value rejected for ${name} in production`);
+    } else if (val.length < 32) {
+      errors.push(`${name} must be at least 32 characters in production`);
+    }
+  }
+
+  const pin = String(envMap.ADMIN_MASTER_PIN || '').trim();
+  if (!pin || isPlaceholderValue(pin) || !/^\d{6}$/.test(pin)) {
+    errors.push('ADMIN_MASTER_PIN must be a real 6-digit numeric PIN in production');
+  }
+
+  const email = String(envMap.ADMIN_MASTER_EMAIL || '').trim();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.push('ADMIN_MASTER_EMAIL must be a valid email address in production');
+  }
+
+  const password = String(envMap.ADMIN_MASTER_PASSWORD || '').trim();
+  if (!password || isPlaceholderValue(password) || password.length < 12) {
+    errors.push('ADMIN_MASTER_PASSWORD must be a non-placeholder password of at least 12 characters in production');
+  }
+
+  const totpSecret = String(envMap.ADMIN_TOTP_SECRET || '').trim();
+  if (!totpSecret || isPlaceholderValue(totpSecret) || !/^[A-Z2-7=]{16,}$/i.test(totpSecret)) {
+    errors.push('ADMIN_TOTP_SECRET must be a valid base32 secret (min 16 chars) in production');
+  }
+
+  return errors;
+}
+
+function parseTrustProxySetting(raw) {
+  const val = String(raw ?? 'loopback').trim();
+  if (!val || val.toLowerCase() === 'false') return false;
+  if (val.toLowerCase() === 'true') return true;
+  if (/^\d+$/.test(val)) return Number(val);
+  return val;
+}
+
+if (IS_PROD) {
+  const prodErrors = validateProductionEnv(process.env);
+  if (prodErrors.length > 0) {
+    console.error('[UltraDownloader] Refusing to boot in production mode due to invalid configuration:');
+    for (const msg of prodErrors) console.error(`  - ${msg}`);
+    console.error('Set real values in backend/.env (see .env.example) and restart.');
+    process.exit(1);
+  }
+}
+
 function requiredSecret(name) {
-  const value = process.env[name];
-  if (value) return value;
+  const value = String(process.env[name] || '').trim();
+  if (value && (!IS_PROD || !isPlaceholderValue(value))) return value;
   if (IS_PROD) {
     console.error(
-      `[UltraDownloader] Missing required environment variable: ${name} (production mode). ` +
-        'Add it to backend/.env and restart.'
+      `[UltraDownloader] Missing or placeholder environment variable: ${name} (production mode).`
     );
     process.exit(1);
   }
@@ -40,9 +112,7 @@ function requiredSecret(name) {
 // MASTER ADMIN IDENTITY (5-layer padlock)
 // Development: generated on first run and printed ONCE to this terminal.
 // Production : ADMIN_MASTER_PIN / _EMAIL / _PASSWORD / ADMIN_TOTP_SECRET
-//              must all be set in .env — the backend refuses to boot otherwise.
-// The generated values are never logged by the HTTP layer, never returned by
-// an API, and never written to a file.
+//              must all be real non-placeholder values in .env.
 // ---------------------------------------------------------------------------
 function base32Secret(bytes = 20) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -71,48 +141,39 @@ function generateDevAdminIdentity() {
 }
 
 function resolveAdminIdentity() {
-  const pin = process.env.ADMIN_MASTER_PIN;
-  const email = process.env.ADMIN_MASTER_EMAIL;
-  const password = process.env.ADMIN_MASTER_PASSWORD;
-  const totpSecret = process.env.ADMIN_TOTP_SECRET;
+  const pin = String(process.env.ADMIN_MASTER_PIN || '').trim();
+  const email = String(process.env.ADMIN_MASTER_EMAIL || '').trim();
+  const password = String(process.env.ADMIN_MASTER_PASSWORD || '').trim();
+  const totpSecret = String(process.env.ADMIN_TOTP_SECRET || '').trim();
 
   if (IS_PROD) {
-    const missing = [
-      ['ADMIN_MASTER_PIN', pin],
-      ['ADMIN_MASTER_EMAIL', email],
-      ['ADMIN_MASTER_PASSWORD', password],
-      ['ADMIN_TOTP_SECRET', totpSecret],
-    ]
-      .filter(([, value]) => !value)
-      .map(([name]) => name);
-    if (missing.length) {
-      console.error(
-        `[UltraDownloader] Missing required admin setting(s) in production: ${missing.join(', ')}. ` +
-          'Set them in backend/.env and restart. No development defaults exist in this build.'
-      );
-      process.exit(1);
-    }
     return { pin, email, password, totpSecret, source: 'env' };
   }
 
   const generated = generateDevAdminIdentity();
-  const identity = {
-    pin: pin || generated.pin,
+  const cleanPin = pin && !isPlaceholderValue(pin) ? pin : '';
+  const cleanPass = password && !isPlaceholderValue(password) ? password : '';
+  const cleanTotp = totpSecret && !isPlaceholderValue(totpSecret) ? totpSecret : '';
+
+  return {
+    pin: cleanPin || generated.pin,
     email: email || generated.email,
-    password: password || generated.password,
-    totpSecret: totpSecret || generated.totpSecret,
-    source: pin && email && password && totpSecret ? 'env' : 'generated',
+    password: cleanPass || generated.password,
+    totpSecret: cleanTotp || generated.totpSecret,
+    source: cleanPin && email && cleanPass && cleanTotp ? 'env' : 'generated',
   };
-  return identity;
 }
 
 const adminIdentity = resolveAdminIdentity();
+const rawDbName = String(process.env.DB_NAME || 'ultradownloader_db').trim();
+const safeDbName = /^[a-zA-Z0-9_]+$/.test(rawDbName) ? rawDbName : 'ultradownloader_db';
 
 export const ENV = {
   NODE_ENV: RAW_NODE_ENV,
   IS_PROD,
   PORT: Number(process.env.PORT || 4000),
   HOST: process.env.HOST || '0.0.0.0',
+  TRUST_PROXY: parseTrustProxySetting(process.env.TRUST_PROXY),
   PUBLIC_SITE_URL: process.env.PUBLIC_SITE_URL || 'http://localhost:5173',
   CORS_ORIGINS: rawOrigins
     .split(',')
@@ -124,7 +185,7 @@ export const ENV = {
   DB_PORT: Number(process.env.DB_PORT || 3306),
   DB_USER: process.env.DB_USER || 'root',
   DB_PASSWORD: process.env.DB_PASSWORD ?? '',
-  DB_NAME: process.env.DB_NAME || 'ultradownloader_db',
+  DB_NAME: safeDbName,
 
   // Storage Directories
   VAULT_STORAGE_DIR: path.resolve(
@@ -145,16 +206,13 @@ export const ENV = {
   AES_256_VAULT_KEY: requiredSecret('AES_256_VAULT_KEY'),
 
   // Master admin identity (seeded into the DB on first start).
-  // `source: 'generated'` means the values were created for this dev run and
-  // were printed once by server.js — they are not stored anywhere else.
   ADMIN_MASTER_PIN: adminIdentity.pin,
   ADMIN_MASTER_EMAIL: adminIdentity.email,
   ADMIN_MASTER_PASSWORD: adminIdentity.password,
   ADMIN_TOTP_SECRET: adminIdentity.totpSecret,
   ADMIN_CREDENTIALS_SOURCE: adminIdentity.source,
 
-  // No development TOTP bypass exists any more: the 6-digit code must always
-  // be derived from ADMIN_TOTP_SECRET.
+  // No development TOTP bypass exists: TOTP is always verified against ADMIN_TOTP_SECRET.
   ADMIN_ALLOW_DEV_TOTP_CODE: '',
 
   ADMIN_IP_ALLOWLIST: (process.env.ADMIN_IP_ALLOWLIST || '')
@@ -167,8 +225,3 @@ export const ENV = {
   GUEST_DAILY_DOWNLOAD_LIMIT: Number(process.env.GUEST_DAILY_DOWNLOAD_LIMIT || 50),
   USER_DAILY_DOWNLOAD_LIMIT: Number(process.env.USER_DAILY_DOWNLOAD_LIMIT || 500),
 };
-
-if (IS_PROD && ENV.ADMIN_MASTER_PIN.length !== 6) {
-  console.error('[UltraDownloader] ADMIN_MASTER_PIN must be exactly 6 digits in production.');
-  process.exit(1);
-}
