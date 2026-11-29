@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { assertSafeOutboundUrl, fetchSafeOutbound, isHostnameMatch } from '../security/antiSsrfGuard.js';
+import { resolveStreamTarget } from './streamTickets.js';
+import { parseRangeHeader } from './fileDownloadService.js';
 import { selectOptimalUpstreamUserAgent } from './idmTurboDownloader.js';
 import { AppError } from '../utils/errors.js';
 
@@ -77,33 +79,13 @@ export function streamLocalFileWithRange(
   res.setHeader('X-Content-Type-Options', 'nosniff');
   applyContentDispositionHeader(res, downloadFileName);
 
-  if (rangeHeader) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
-    if (!match || (!match[1] && !match[2]) || totalSize <= 0) {
-      res.setHeader('Content-Range', `bytes */${totalSize}`);
-      return res.status(416).end();
-    }
-    let start;
-    let end;
-    if (!match[1] && match[2]) {
-      // RFC 9110 suffix-byte-range-spec: bytes=-N
-      const suffix = parseInt(match[2], 10);
-      if (!Number.isFinite(suffix) || suffix <= 0) {
-        res.setHeader('Content-Range', `bytes */${totalSize}`);
-        return res.status(416).end();
-      }
-      start = Math.max(totalSize - suffix, 0);
-      end = totalSize - 1;
-    } else {
-      start = parseInt(match[1], 10);
-      end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
-    }
-
-    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= totalSize || start > end) {
-      res.setHeader('Content-Range', `bytes */${totalSize}`);
-      return res.status(416).end();
-    }
-
+  const parsedRange = parseRangeHeader(rangeHeader, totalSize);
+  if (parsedRange.state === 'invalid' || parsedRange.state === 'unsatisfiable') {
+    res.setHeader('Content-Range', `bytes */${totalSize}`);
+    return res.status(416).end();
+  }
+  if (parsedRange.state === 'ok') {
+    const { start, end } = parsedRange;
     const chunkSize = end - start + 1;
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
@@ -124,7 +106,9 @@ export function streamLocalFileWithRange(
 // attachment streaming straight into Windows PC `IDMan.exe` or Google Chrome!
 // ============================================================================
 export async function proxyRemoteMediaStream(req, res, { asAttachment = false } = {}) {
-  const targetUrl = String(req.query.url || '').trim();
+  // The upstream URL must be a signed stream token (or a raw URL from a
+  // legitimate internal caller); the route itself is authenticated.
+  const targetUrl = resolveStreamTarget(req);
   const parsed = await assertSafeOutboundUrl(targetUrl, { performDnsCheck: true });
   const customReferer = String(req.query.referer || '').trim();
   const requestedFilename = String(
@@ -196,7 +180,7 @@ export async function proxyRemoteMediaStream(req, res, { asAttachment = false } 
     res.status(200);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
     return res.send(rewritten);
   }
 
@@ -204,7 +188,6 @@ export async function proxyRemoteMediaStream(req, res, { asAttachment = false } 
   res.setHeader('Content-Type', sanitizeStreamContentType(contentType));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
-  res.setHeader('Access-Control-Allow-Origin', '*');
 
   if (asAttachment || requestedFilename) {
     applyContentDispositionHeader(res, requestedFilename || 'UltraDownloader_Video.mp4');
@@ -289,7 +272,7 @@ function pickHighestBandwidthVariant(manifestText, baseUrl) {
 }
 
 export async function streamHlsDownloadAsFile(req, res) {
-  const targetUrl = String(req.query.url || '').trim();
+  const targetUrl = resolveStreamTarget(req);
   const parsedTarget = await assertSafeOutboundUrl(targetUrl, { performDnsCheck: true });
   const referer = String(req.query.referer || '').trim();
   const requested =
@@ -353,7 +336,6 @@ export async function streamHlsDownloadAsFile(req, res) {
   res.setHeader('Content-Type', isFmp4 ? 'video/mp4' : 'video/mp2t');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', 'none');
-  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'no-store');
   applyContentDispositionHeader(res, isFmp4 ? fileName.replace(/\.ts$/i, '.mp4') : fileName);
 
@@ -375,8 +357,12 @@ export async function streamHlsDownloadAsFile(req, res) {
     }
   }
 
+  let totalWrittenBytes = 0;
   const writeChunk = async (chunkUrl) => {
     if (clientGone) return { ok: false, aborted: true };
+    if (totalWrittenBytes >= STREAM_PROXY_MAX_BYTES) {
+      return { ok: false, tooLarge: true };
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       if (clientGone) return { ok: false, aborted: true };
       try {
@@ -396,7 +382,11 @@ export async function streamHlsDownloadAsFile(req, res) {
         if (segLen > HLS_SEGMENT_MAX_BYTES) return { ok: false };
         const buffer = Buffer.from(await upstream.arrayBuffer());
         if (buffer.length > HLS_SEGMENT_MAX_BYTES) return { ok: false };
+        if (totalWrittenBytes + buffer.length > STREAM_PROXY_MAX_BYTES) {
+          return { ok: false, tooLarge: true };
+        }
         if (clientGone) return { ok: false, aborted: true };
+        totalWrittenBytes += buffer.length;
         if (!res.write(buffer)) {
           await new Promise((resolve) => res.once('drain', resolve));
         }
@@ -408,33 +398,42 @@ export async function streamHlsDownloadAsFile(req, res) {
     return { ok: false };
   };
 
+  // A failed segment is retried once (inside writeChunk), then the WHOLE
+  // transfer fails. Silently skipping segments produced a truncated file with
+  // an HTTP 200, which Chrome/IDM saved as if it were complete.
   try {
     if (initSegment) {
       const initResult = await writeChunk(initSegment);
-      if (!initResult.ok) return;
-    }
-    let consecutiveFailures = 0;
-    for (const segmentUrl of segments) {
-      if (clientGone) break;
-      const result = await writeChunk(segmentUrl);
-      if (result.aborted) break;
-      if (!result.ok) {
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= 3) break;
-      } else {
-        consecutiveFailures = 0;
+      if (initResult.aborted) return res.destroy();
+      if (!initResult.ok) {
+        throw new AppError(502, 'HLS_SEGMENT_FAILED', 'The HLS init segment could not be fetched.');
       }
     }
-  } finally {
-    if (!res.writableEnded) res.end();
+    for (const segmentUrl of segments) {
+      if (clientGone) return res.destroy();
+      const result = await writeChunk(segmentUrl);
+      if (result.aborted) return res.destroy();
+      if (!result.ok) {
+        throw new AppError(
+          502,
+          'HLS_SEGMENT_FAILED',
+          'An HLS segment could not be fetched after a retry — the download was aborted instead of saving a truncated file.'
+        );
+      }
+    }
+  } catch (err) {
+    // Headers are already sent: destroy the socket so the client sees a
+    // failed (partial) transfer rather than a clean, truncated file.
+    return res.destroy(err);
   }
+  if (!res.writableEnded) res.end();
 }
 
 // ============================================================================
 // PURE NODE.JS LIVE PREVIEW RESOLVER (ZERO `yt-dlp.exe` DEPENDENCY!)
 // ============================================================================
 export async function pipeLivePureJsPreview(req, res) {
-  const targetUrl = String(req.query.url || '').trim();
+  const targetUrl = resolveStreamTarget(req);
   await assertSafeOutboundUrl(targetUrl, { performDnsCheck: true });
 
   const { analyzeMediaUrl } = await import('./extractorEngine.js');
@@ -448,20 +447,26 @@ export async function pipeLivePureJsPreview(req, res) {
     throw new AppError(422, 'STREAM_UNAVAILABLE', 'Unable to resolve preview stream.');
   }
 
-  // Absolute preview URLs are re-validated (SSRF); relative same-origin
-  // /api/v1/stream/... paths need no external check.
-  if (/^https?:\/\//i.test(directPreview)) {
-    await assertSafeOutboundUrl(directPreview, { performDnsCheck: true });
+  // H3 — no open redirect. Only a same-origin relative /api/v1/stream/... path
+  // or an absolute URL that passes the SSRF/host guard may be redirected to.
+  if (String(directPreview).startsWith('/')) {
+    if (!directPreview.startsWith('/api/v1/stream/') || directPreview.startsWith('//')) {
+      throw new AppError(400, 'INVALID_REDIRECT', 'Preview target must be an UltraDownloader stream path.');
+    }
+    return res.redirect(302, directPreview);
   }
-
-  return res.redirect(302, directPreview);
+  const safePreview = await assertSafeOutboundUrl(directPreview, { performDnsCheck: true });
+  return res.redirect(302, safePreview.toString());
 }
 
 // ============================================================================
 // REAL SUBTITLE STREAM FETCHER (.VTT / .SRT)
 // ============================================================================
 export async function proxySubtitleDownload(req, res) {
-  const targetUrl = String(req.query.url || '').trim();
+  // Subtitles are also fetched by external players that cannot carry our
+  // signature, so a raw URL is accepted here — but it still goes through the
+  // full SSRF guard below before any bytes are returned.
+  const targetUrl = resolveStreamTarget(req, { allowRaw: true });
   const lang = String(req.query.lang || 'en').replace(/[^a-zA-Z0-9_-]/g, '');
   const parsed = await assertSafeOutboundUrl(targetUrl, { performDnsCheck: true });
 

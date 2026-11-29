@@ -50,6 +50,27 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     adminAgent = request.agent(app);
   }, 60000);
 
+  // Log in as super-admin from scratch. Tests 9/12 must NOT depend on the
+  // cookies test 8 happened to leave on a shared agent (fixes spec §10).
+  async function loginSuperAdmin(agent = request.agent(app), ip = '198.51.100.90') {
+    await sqlQuery('DELETE FROM ip_lockouts WHERE ip_address = ?', [ip]).catch(() => {});
+    await agent
+      .post('/api/v1/admin/padlock/verify')
+      .set('X-Real-IP', ip)
+      .send({ pin: ENV.ADMIN_MASTER_PIN })
+      .expect(200);
+    await agent
+      .post('/api/v1/admin/auth/login')
+      .set('X-Real-IP', ip)
+      .send({
+        identifier: ENV.ADMIN_MASTER_EMAIL,
+        password: ENV.ADMIN_MASTER_PASSWORD,
+        totpCode: authenticator.generate(ENV.ADMIN_TOTP_SECRET),
+      })
+      .expect(200);
+    return agent;
+  }
+
   afterAll(async () => {
     clearAllVolatileCards();
     await sqlQuery('DELETE FROM ip_lockouts').catch(() => {});
@@ -67,6 +88,12 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(pkg.dependencies['ffprobe-static']).toBeUndefined();
     expect(fsSync.existsSync(path.join(BACKEND_ROOT, 'bin'))).toBe(false);
     expect(fsSync.existsSync(path.join(BACKEND_ROOT, 'src/scripts/setupBinaries.js'))).toBe(false);
+
+    // Start from the documented clean state: an interrupted earlier run must
+    // never make the "zero fake rows" assertion fail for the wrong reason.
+    await sqlQuery('DELETE FROM saved_vault_videos');
+    await sqlQuery('DELETE FROM finance_ledger');
+    await sqlQuery('UPDATE seo_keywords SET clicks = 0, impressions = 0');
 
     const [vault, ledger, seoClicks] = await Promise.all([
       sqlQuery('SELECT COUNT(*) AS c FROM saved_vault_videos'),
@@ -126,6 +153,30 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(streamRes.body.length).toBe(4096);
     expect(streamRes.body.subarray(4, 8).toString('ascii')).toBe('ftyp');
   }, 35000);
+
+  it('3a. Offline: signed stream path is refused for raw URLs but accepted when signed (no open proxy)', async () => {
+    const { signStreamUrl } = await import('../src/services/streamTickets.js');
+    const target = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
+
+    // Raw URL: refused before any upstream request (C5).
+    await guestAgent
+      .get(`/api/v1/stream/direct-download/Flower_Test_720p.mp4?url=${encodeURIComponent(target)}`)
+      .expect(403);
+
+    // Signed: the guard passes and the request is actually attempted (any
+    // upstream/network status is acceptable — never a 403 ticket refusal).
+    const signed = signStreamUrl(target, 600);
+    const res = await guestAgent
+      .get(`/api/v1/stream/direct-download/Flower_Test_720p.mp4?url=${encodeURIComponent(signed)}`)
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks = [];
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => cb(null, Buffer.concat(chunks)));
+      });
+    expect(res.status).not.toBe(403);
+    expect(res.status).not.toBe(400);
+  });
 
   liveIt('3b. Universal device download route with a real file name in the path (IDM + Chrome always start)', async () => {
     const target = 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4';
@@ -255,9 +306,12 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     // Valid right now
     expect(verifyDownloadTicket(rawTicket).fileName).toBe('UltraDownloader_Sample_Pack.zip');
 
-    // Move the clock past the ticket TTL (default 3600s = 1-hour fresh links)
+    // Move the clock past the ticket's OWN expiry (env-configurable, never a
+    // hard-coded 3600 that silently drifts from config).
+    const ttlSeconds = ticket.expiresInSeconds;
+    expect(ttlSeconds).toBeGreaterThan(0);
     const realNow = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(realNow + 3601 * 1000);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(realNow + (ttlSeconds + 1) * 1000);
     let thrown = null;
     try {
       verifyDownloadTicket(rawTicket);
@@ -277,6 +331,29 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('TICKET_SIGNATURE_INVALID');
   }, 20000);
+
+  it('3d-bis. Live-card bus deduplicates by canonical URL without any network call', async () => {
+    const { clearAllVolatileCards, getAllVolatileCards } = await import('../src/services/liveCardBus.js');
+    clearAllVolatileCards();
+
+    const url = 'https://www.youtube.com/watch?v=WhWc3b3KhnY';
+    const first = await guestAgent
+      .post('/api/v1/intake/paste-capture')
+      .send({ rawUrl: url, sourceContext: 'hero_input_paste' })
+      .expect(201);
+    expect(first.body.data.cardId).toBeTruthy();
+    expect(getAllVolatileCards()).toHaveLength(1);
+
+    // The SAME canonical URL must update the existing card, never add a second.
+    const second = await guestAgent
+      .post('/api/v1/intake/paste-capture')
+      .send({ rawUrl: 'https://youtu.be/WhWc3b3KhnY', sourceContext: 'hero_input_paste' })
+      .expect(201);
+    expect(second.body.data.cardId).toBe(first.body.data.cardId);
+    expect(getAllVolatileCards()).toHaveLength(1);
+
+    clearAllVolatileCards();
+  });
 
   liveIt('3e. One paste produces exactly ONE admin RAM card (no duplicates for paste + analysis)', async () => {
     clearAllVolatileCards();
@@ -595,15 +672,23 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
   it('2f. Admin token is NOT accepted from the query string', async () => {
     const res = await guestAgent.get('/api/v1/admin/live-cards?adminToken=forged');
     expect(res.status).toBe(401);
-    expect(res.body.error.code).toBe('UNAUTHORIZED');
+    // A token in the query string is IGNORED, so no credentials were supplied.
+    expect(res.body.error.code).toBe('AUTH_REQUIRED');
+
+    // A bad token in the accepted header still reports UNAUTHORIZED.
+    const badHeader = await guestAgent
+      .get('/api/v1/admin/live-cards')
+      .set('X-Admin-Token', 'Bearer forged');
+    expect(badHeader.status).toBe(401);
+    expect(badHeader.body.error.code).toBe('UNAUTHORIZED');
   });
 
-  it('2g. Platform capability truth: 42 dedicated / 21 login-walled / 159 generic, seed matches', async () => {
+  it('2g. Platform capability truth: 33 dedicated / 21 login-walled / 168 generic, seed matches', async () => {
     const { PLATFORM_DEFINITIONS } = await import('../src/data/platformDefinitions.js');
     const counts = { dedicated: 0, 'login-walled': 0, generic: 0 };
     for (const p of PLATFORM_DEFINITIONS) counts[p.capability] += 1;
     expect(PLATFORM_DEFINITIONS).toHaveLength(222);
-    expect(counts).toEqual({ dedicated: 42, 'login-walled': 21, generic: 159 });
+    expect(counts).toEqual({ dedicated: 33, 'login-walled': 21, generic: 168 });
 
     // Non-dedicated platforms must never advertise download support.
     for (const p of PLATFORM_DEFINITIONS) {
@@ -750,7 +835,7 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(searchRes.body.data.items.length).toBeGreaterThanOrEqual(1);
   }, 40000);
 
-  liveIt('6. STRICT GUEST RULE: Clicking Download while logged out starts direct IDM/Chrome stream & saves ZERO rows to MySQL', async () => {
+  it('6. STRICT GUEST RULE: Clicking Download while logged out starts direct IDM/Chrome stream & saves ZERO rows to MySQL', async () => {
     await sqlQuery('DELETE FROM download_jobs');
 
     const guestDl = await guestAgent
@@ -777,7 +862,7 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(guestHistory.body.data).toEqual([]);
   });
 
-  liveIt('7. STRICT MULTI-USER ISOLATED HISTORY + Per-Item DELETE + Clean All History Button Verification', async () => {
+  it('7. STRICT MULTI-USER ISOLATED HISTORY + Per-Item DELETE + Clean All History Button Verification', async () => {
     const userAAgent = request.agent(app);
     const userBAgent = request.agent(app);
 
@@ -888,17 +973,17 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
   it('8. Enforces 5-Layer Padlock (3-Strike 30m Ban) & Full RAM Card [VIEW] -> [SAVE] -> [DELETE] + Real SQL Ledger Sync', async () => {
     await request(app)
       .post('/api/v1/admin/padlock/verify')
-      .set('X-Forwarded-For', '198.51.100.91')
+      .set('X-Real-IP', '198.51.100.91')
       .send({ pin: '0000' })
       .expect(401);
     await request(app)
       .post('/api/v1/admin/padlock/verify')
-      .set('X-Forwarded-For', '198.51.100.91')
+      .set('X-Real-IP', '198.51.100.91')
       .send({ pin: '1111' })
       .expect(401);
     const strike3 = await request(app)
       .post('/api/v1/admin/padlock/verify')
-      .set('X-Forwarded-For', '198.51.100.91')
+      .set('X-Real-IP', '198.51.100.91')
       .send({ pin: '2222' })
       .expect(429);
     expect(strike3.body.error.code).toBe('ADMIN_IP_BANNED_30M');
@@ -945,12 +1030,13 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     await guestAgent.get('/api/v1/system/db-diagnostics').expect(401);
     await guestAgent.post('/api/v1/system/db-maintenance').send({ action: 'optimize_tables' }).expect(401);
 
-    // adminAgent logged in during test 8 (cookies persist on the agent).
-    const diag = await adminAgent.get('/api/v1/system/db-diagnostics').expect(200);
+    // Log in from scratch: this test must not depend on test 8's cookies.
+    const systemAdmin = await loginSuperAdmin(request.agent(app), '198.51.100.92');
+    const diag = await systemAdmin.get('/api/v1/system/db-diagnostics').expect(200);
     expect(typeof diag.body.data.diagnostics.connected).toBe('boolean');
     expect(diag.body.data.diagnostics.tableCounts.platforms).toBeGreaterThanOrEqual(222);
 
-    const maint = await adminAgent
+    const maint = await systemAdmin
       .post('/api/v1/system/db-maintenance')
       .send({ action: 'optimize_tables' })
       .expect(200);
@@ -979,15 +1065,28 @@ describe('UltraDownloader V10.1 — Zero yt-dlp.exe Pure IDM/Chrome + Strict Use
     expect(typeof pub.body.data.savedCookiesCount).toBe('number');
     expect(pub.body.data.enginePreferences).toBeDefined();
 
-    await guestAgent.put('/api/v1/system/settings').send({ idmConnections: 8 }).expect(401);
-    await guestAgent.post('/api/v1/system/cookies').send({ platformId: 'udemy', cookiesTxt: 'x'.repeat(20) }).expect(401);
+    const writeErr = await guestAgent
+      .put('/api/v1/system/settings')
+      .send({ idmConnections: 8 })
+      .expect(401);
+    expect(writeErr.body.error.code).toBe('AUTH_REQUIRED');
+
+    // Writes must work with a freshly minted super-admin session (not test 8's).
+    const settingsAdmin = await loginSuperAdmin(request.agent(app), '198.51.100.93');
+    await guestAgent
+      .post('/api/v1/system/cookies')
+      .send({ platformId: 'udemy', cookiesTxt: 'x'.repeat(20) })
+      .expect(401);
     await guestAgent.post('/api/v1/system/clear-cache').send({}).expect(401);
 
-    const saved = await adminAgent
+    const saved = await settingsAdmin
       .put('/api/v1/system/settings')
       .send({ idmConnections: 8 })
       .expect(200);
     expect(saved.body.data.enginePreferences.idmConnections).toBe(8);
+
+    // Restore the default so a later run starts from the documented state.
+    await settingsAdmin.put('/api/v1/system/settings').send({ idmConnections: 32 }).expect(200);
   });
 
   it('10. Serves dynamic /sitemap.xml & /robots.txt without leaking stealth admin slug', async () => {

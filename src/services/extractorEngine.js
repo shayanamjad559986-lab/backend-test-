@@ -40,6 +40,7 @@ import {
   getWindowsIdmStatus,
 } from './idmTurboDownloader.js';
 import { cachedOrCoalesced, runtimeEnginePreferences } from './trafficEngine.js';
+import { buildSignedStreamPath, signStreamUrl } from './streamTickets.js';
 import {
   SEARCH_PROVIDERS,
   SEARCH_SOURCES,
@@ -134,7 +135,7 @@ export async function getMediaBinariesStatus() {
     ffprobeBinaryPath: null,
     engineMode: 'Pure Node.js Direct IDM/Chrome 32x Stream Engine',
     windowsIdmDetected: winIdm.detected,
-    windowsIdmPath: winIdm.binaryPath,
+    // Binary path intentionally omitted from this public status payload (M6).
     teraboxFreeEngineReady: true,
     idmParallelThreads: runtimeEnginePreferences.idmConnections || 32,
   };
@@ -189,7 +190,14 @@ export async function getActivePlatformsFromDb() {
           accentColor: r.accent_color,
           iconKey: r.icon_key,
           iconSvg: r.icon_svg || '',
-          domains: JSON.parse(r.domains_json || '[]'),
+          domains: (() => {
+            try {
+              const parsed = JSON.parse(r.domains_json || '[]');
+              return Array.isArray(parsed) ? parsed : [];
+            } catch {
+              return [];
+            }
+          })(),
           exampleUrl: r.example_url || '',
           seoSlug: r.seo_slug,
           isAdult: Boolean(r.is_adult),
@@ -212,8 +220,11 @@ export async function getActivePlatformsFromDb() {
 }
 
 export function formatDurationSeconds(sec) {
-  const s = Math.max(0, Math.round(Number(sec || 0)));
-  if (!s) return 'Live Stream';
+  const n = Number(sec);
+  // An UNKNOWN duration is empty — never "Live Stream", which was a claim the
+  // extractor could not back up.
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const s = Math.max(0, Math.round(n));
   const hrs = Math.floor(s / 3600);
   const mins = Math.floor((s % 3600) / 60);
   const rem = s % 60;
@@ -248,12 +259,13 @@ function buildSafeDownloadFileName(rawTitle, qualitySuffix = 'HD', ext = 'mp4') 
   return `${cleanBase}_${cleanQual}.${ext}`;
 }
 
+// Builds a same-origin direct-download path whose upstream URL is HMAC-signed
+// (short-lived), so /stream/direct-download is never an anonymous open proxy.
 export function wrapDirectPassThroughUrl(directMediaUrl, fileName, referer = '') {
-  return `/api/v1/stream/direct-download?url=${encodeURIComponent(
-    directMediaUrl
-  )}&filename=${encodeURIComponent(fileName)}${
-    referer ? `&referer=${encodeURIComponent(referer)}` : ''
-  }`;
+  return buildSignedStreamPath('/api/v1/stream/direct-download', directMediaUrl, {
+    filename: fileName,
+    referer,
+  });
 }
 
 export function cookieTxtToHeader(cookieTxt = '') {
@@ -457,7 +469,9 @@ export async function searchLiveVideos(input, modeArg = 'video', limitArg = 12) 
         // Unknown view counts are left EMPTY — never invented as "Live Verified".
         viewCountText: v.views ? `${Number(v.views).toLocaleString()} views` : '',
         thumbnailUrl: v.thumbnail || v.image || '',
-        platformId: mode === 'music' ? 'ytmusic' : 'youtube',
+        // `ytmusic` / `archiveorg` were returned as platform ids but exist in no
+        // registry entry; map them onto the real ids the UI can resolve.
+        platformId: 'youtube',
         platformName: mode === 'music' ? 'YouTube Music' : 'YouTube',
         source: 'youtube',
       })),
@@ -553,14 +567,33 @@ async function inspectDirectMediaUrl(url, platform, fallbackTitle = '', fallback
     .trim();
   const title = fallbackTitle || rawName || 'Direct High-Speed Media Stream';
   const isHls = /\.m3u8(\?|$)/i.test(url) || contentType.includes('mpegurl');
-  const isAudio = /\.(mp3|m4a|ogg|wav)(\?|$)/i.test(url) || contentType.startsWith('audio/');
-  const ext = isAudio ? 'mp3' : isHls ? 'ts' : 'mp4';
+  const isAudio = /\.(mp3|m4a|ogg|wav|aac|flac)(\?|$)/i.test(url) || contentType.startsWith('audio/');
+  // Derive the extension from the URL itself (with the content-type as a
+  // fallback) instead of forcing `.mp4` onto every non-audio file.
+  const extFromPath = (() => {
+    const m = /\.(mp4|mkv|webm|m3u8|ts|mp3|m4a|ogg|wav|aac|flac)(\?|$)/i.exec(
+      new URL(url).pathname
+    );
+    return m ? m[1].toLowerCase() : '';
+  })();
+  const extFromType = (() => {
+    const t = String(contentType).toLowerCase();
+    if (t.includes('mpegurl')) return 'm3u8';
+    if (t.includes('matroska')) return 'mkv';
+    if (t.includes('webm')) return 'webm';
+    if (t.includes('mp2t')) return 'ts';
+    if (t.includes('mpeg')) return 'mp3';
+    if (t.includes('mp4') || t.includes('audio/m4a')) return 'm4a';
+    if (t.includes('mp4')) return 'mp4';
+    return '';
+  })();
+  const ext = isHls ? 'ts' : extFromPath === 'm3u8' ? 'ts' : extFromPath || extFromType || 'mp4';
 
   const dlFileName = buildSafeDownloadFileName(title, isHls ? 'HLS_Stream' : 'Direct_Original', ext);
   const passUrl = isHls
-    ? `/api/v1/stream/hls-download/${encodeURIComponent(dlFileName)}?url=${encodeURIComponent(url)}`
+    ? buildSignedStreamPath(`/api/v1/stream/hls-download/${encodeURIComponent(dlFileName)}`, url)
     : wrapDirectPassThroughUrl(url, dlFileName, url);
-  const proxyUrl = `/api/v1/stream/proxy?url=${encodeURIComponent(url)}`;
+  const proxyUrl = buildSignedStreamPath('/api/v1/stream/proxy', url);
 
   return {
     extractorTier: 'Direct IDM / Chrome HTTP 206 Stream Engine',
@@ -619,9 +652,9 @@ async function inspectDirectMediaUrl(url, platform, fallbackTitle = '', fallback
           qualitySub: isAudio ? 'Native MP3/M4A' : 'Direct Stream',
           height: null,
           fps: null,
-          formatExt: isAudio ? 'mp3' : ext,
+          formatExt: isAudio ? ext || 'mp3' : ext,
           hasAudio: true,
-          hasVideo: !isAudio,
+          hasVideo: false,
           badge: 'Direct Audio',
           sizeBytes: contentLength || null,
           directCdnUrl: url,
@@ -772,6 +805,7 @@ async function extractYoutubeDirectStreams(videoId, canonicalUrl, platform) {
 
   const videoAudio = [];
   const seenVa = new Set();
+  const seenAdaptiveInVa = new Set();
 
   // 1) Combined Progressive Video + Audio MP4 (100% single file with sound for Chrome & PC IDM!)
   for (const f of combinedFormats.sort((a, b) => Number(b.height || 0) - Number(a.height || 0))) {
@@ -821,29 +855,8 @@ async function extractYoutubeDirectStreams(videoId, canonicalUrl, platform) {
     const ext = String(f.mimeType || '').includes('mp4') ? 'mp4' : 'webm';
     const bytes = Number(f.contentLength || 0) || null;
 
-    if (!seenVa.has(tier.key)) {
-      seenVa.add(tier.key);
-      const dlName = buildSafeDownloadFileName(title, tier.key, ext);
-      videoAudio.push({
-        formatId: `yt-hd-${f.itag}`,
-        formatSelector: `itag_${f.itag}`,
-        label: `${tier.title} (${f.qualityLabel || `${h}p`}) — Direct ${ext.toUpperCase()} Stream`,
-        qualityKey: tier.key,
-        qualityTitle: tier.title,
-        qualitySub: `${ext.toUpperCase()} · IDM 32x Direct`,
-        height: h,
-        fps: f.fps || 30,
-        formatExt: ext,
-        hasAudio: false,
-        hasVideo: true,
-        requiresMux: false,
-        badge: h >= 1080 ? 'Ultra HD Direct' : 'Direct IDM / Chrome',
-        sizeBytes: bytes,
-        directCdnUrl: f.url,
-        streamUrl: wrapDirectPassThroughUrl(f.url, dlName),
-      });
-    }
-
+    // Video-only adaptive formats have NO audio track: they belong in
+    // `videoOnly` (requiresMux) and must never masquerade as "with sound".
     const voKey = `${h}-${ext}`;
     if (!seenHeight.has(voKey)) {
       seenHeight.add(voKey);
@@ -860,7 +873,8 @@ async function extractYoutubeDirectStreams(videoId, canonicalUrl, platform) {
         formatExt: ext,
         hasAudio: false,
         hasVideo: true,
-        badge: 'Direct CDN',
+        requiresMux: true,
+        badge: 'Direct CDN (video only)',
         sizeBytes: bytes,
         directCdnUrl: f.url,
         streamUrl: wrapDirectPassThroughUrl(f.url, dlName),
@@ -928,11 +942,22 @@ async function extractYoutubeDirectStreams(videoId, canonicalUrl, platform) {
       lang,
       label: `${name} (VTT)`,
       ext: 'vtt',
-      downloadUrl: `/api/v1/stream/subtitle?lang=${encodeURIComponent(lang)}&url=${encodeURIComponent(
-        vttUrl
-      )}`,
+      downloadUrl: buildSignedStreamPath('/api/v1/stream/subtitle', vttUrl, { lang }),
     };
   });
+
+  // A `signatureCipher`-only payload has formats but no usable `url`: claiming
+  // success there produced an empty result labelled "HD MP4". Fail honestly.
+  if (videoAudio.length === 0 && videoOnly.length === 0 && audioOnly.length === 0) {
+    if (!hlsManifestUrl) {
+      throw new AppError(
+        422,
+        'EXTRACTION_FAILED',
+        'YouTube returned only ciphered formats for this video and no playable HLS manifest could be resolved.',
+        { platformId: 'youtube', videoId, cipheredOnly: true }
+      );
+    }
+  }
 
   const bestPreviewSource = combinedFormats[0]?.url || hlsManifestUrl || sortedAdaptiveVideos[0]?.url;
   const previewMode = combinedFormats[0]?.url
@@ -952,14 +977,16 @@ async function extractYoutubeDirectStreams(videoId, canonicalUrl, platform) {
       durationSeconds: durationSec,
       durationText: formatDurationSeconds(durationSec),
       viewCount,
-      viewCountText: viewCount ? `${viewCount.toLocaleString()} views` : 'Live Verified',
+      viewCountText: viewCount ? `${viewCount.toLocaleString()} views` : '',
       thumbnailUrl: bestThumb,
       maxResolutionLabel: videoAudio[0]?.qualityTitle || 'HD MP4',
       estimatedBestSizeBytes: videoAudio[0]?.sizeBytes || null,
       isAdult: false,
       previewPlayer: {
         mode: previewMode,
-        streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(bestPreviewSource)}`,
+        streamUrl: bestPreviewSource
+          ? buildSignedStreamPath('/api/v1/stream/proxy', bestPreviewSource)
+          : '',
       },
     },
     streams: {
@@ -1034,9 +1061,13 @@ async function tryDailymotionExtractor(healedUrl, platform) {
       requiresMux: false,
       sizeBytes: 0,
       directCdnUrl: item.url,
-      streamUrl: isHls
-        ? `/api/v1/stream/hls-download/Dailymotion_Stream.ts?url=${encodeURIComponent(item.url)}&referer=${encodeURIComponent(canonicalDmUrl)}`
-        : `/api/v1/stream/direct-download/Dailymotion_Video.mp4?url=${encodeURIComponent(item.url)}&referer=${encodeURIComponent(canonicalDmUrl)}`,
+      streamUrl: buildSignedStreamPath(
+        isHls
+          ? '/api/v1/stream/hls-download/Dailymotion_Stream.ts'
+          : '/api/v1/stream/direct-download/Dailymotion_Video.mp4',
+        item.url,
+        { referer: canonicalDmUrl }
+      ),
     };
   });
 
@@ -1054,7 +1085,9 @@ async function tryDailymotionExtractor(healedUrl, platform) {
       subtitles: [],
       previewPlayer: {
         mode: videoAudio[0].formatExt === 'ts' ? 'hls_proxy' : 'direct_range_proxy',
-        streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(videoAudio[0].directCdnUrl)}&referer=${encodeURIComponent(canonicalDmUrl)}`,
+        streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', videoAudio[0].directCdnUrl, {
+          referer: canonicalDmUrl,
+        }),
       },
       streams: { videoWithAudio: videoAudio, videoOnly: [], audioOnly: [] },
     },
@@ -1075,7 +1108,8 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
       signal: AbortSignal.timeout(10000),
     }).catch(() => null);
     if (apiRes?.ok) {
-      const meta = await apiRes.json();
+      const meta = await apiRes.json().catch(() => null);
+      if (meta) {
       const rawFiles = [
         ...(Array.isArray(meta.files) ? meta.files : []),
         ...(Array.isArray(meta.streamingPlaylists?.[0]?.files)
@@ -1122,9 +1156,9 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
             lang: c.language?.id || 'en',
             label: `${c.language?.label || 'Subtitle'} (VTT)`,
             ext: 'vtt',
-            downloadUrl: `/api/v1/stream/subtitle?lang=${encodeURIComponent(
-              c.language?.id || 'en'
-            )}&url=${encodeURIComponent(absSub)}`,
+            downloadUrl: buildSignedStreamPath('/api/v1/stream/subtitle', absSub, {
+              lang: c.language?.id || 'en',
+            }),
           };
         });
 
@@ -1151,7 +1185,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
             isAdult: Boolean(meta.nsfw || platform?.isAdult),
             previewPlayer: {
               mode: 'direct_range_proxy',
-              streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(previewRaw)}`,
+              streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', previewRaw),
             },
           },
           streams: {
@@ -1169,7 +1203,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
                 fps: null,
                 formatExt: 'mp4',
                 hasAudio: true,
-                hasVideo: true,
+                hasVideo: false,
                 badge: 'Direct Stream',
                 sizeBytes: videoAudio[videoAudio.length - 1]?.sizeBytes || null,
                 directCdnUrl: videoAudio[videoAudio.length - 1]?.directCdnUrl,
@@ -1180,6 +1214,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           },
           folderItems: [],
         };
+      }
       }
     }
   }
@@ -1197,11 +1232,14 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
     if (tkJson?.code === 0 && tkJson?.data) {
       const d = tkJson.data;
       const title = d.title || `TikTok_${d.id}`;
-      const hdUrl = d.hdplay || d.play;
-      const sdUrl = d.play || hdUrl;
-      const mp3Url = d.music;
-      const videoAudio = [
-        {
+      const isUsable = (u) => typeof u === 'string' && /^https:\/\//i.test(u.trim());
+      // A TikTok card with no video URL must fail, not emit `proxy?url=undefined`.
+      const hdUrl = isUsable(d.hdplay) ? d.hdplay.trim() : isUsable(d.play) ? d.play.trim() : '';
+      const sdUrl = isUsable(d.play) ? d.play.trim() : hdUrl;
+      const mp3Url = isUsable(d.music) ? d.music.trim() : '';
+      if (!hdUrl && !mp3Url) return null;
+      const videoAudio = [];
+      if (hdUrl) videoAudio.push({
           formatId: 'tk-hd-nowm',
           formatSelector: 'tiktok_hd_nowm',
           label: 'Full HD 1080p — No Watermark Direct MP4',
@@ -1222,8 +1260,8 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
             buildSafeDownloadFileName(title, '1080p_NoWM', 'mp4'),
             'https://www.tikwm.com/'
           ),
-        },
-        {
+        });
+      if (sdUrl) videoAudio.push({
           formatId: 'tk-sd-nowm',
           formatSelector: 'tiktok_sd_nowm',
           label: 'Standard 720p — Fast No Watermark MP4',
@@ -1244,8 +1282,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
             buildSafeDownloadFileName(title, '720p_NoWM', 'mp4'),
             'https://www.tikwm.com/'
           ),
-        },
-      ];
+        });
 
       const audioOnly = mp3Url
         ? [
@@ -1291,7 +1328,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           isAdult: false,
           previewPlayer: {
             mode: 'direct_range_proxy',
-            streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(sdUrl)}`,
+            streamUrl: sdUrl ? buildSignedStreamPath('/api/v1/stream/proxy', sdUrl) : '',
           },
         },
         streams: { videoAudio, videoOnly: [], audioOnly, subtitles: [] },
@@ -1334,7 +1371,7 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           isAdult: false,
           previewPlayer: {
             mode: 'direct_range_proxy',
-            streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(vidMedia.url)}`,
+            streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', vidMedia.url),
           },
         },
         streams: {
@@ -1405,7 +1442,11 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           badge: 'Video + Audio',
           sizeBytes: null,
           directCdnUrl: rv.hls_url,
-          streamUrl: `/api/v1/stream/hls-download/${encodeURIComponent(hlsName)}?url=${encodeURIComponent(rv.hls_url)}&referer=${encodeURIComponent(healedUrl)}`,
+          streamUrl: buildSignedStreamPath(
+            `/api/v1/stream/hls-download/${encodeURIComponent(hlsName)}`,
+            rv.hls_url,
+            { referer: healedUrl }
+          ),
         });
       }
       if (rv.fallback_url) {
@@ -1480,11 +1521,14 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           isAdult: Boolean(post.over_18),
           previewPlayer: {
             mode: rv.hls_url ? 'hls_proxy' : 'direct_range_proxy',
-            streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(primaryPreview)}`,
+            streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', primaryPreview),
           },
         },
         streams: {
-          videoAudio: videoAudio.length > 0 ? videoAudio : videoOnly,
+          // videoAudio may ONLY contain muxed (video+audio) streams. A Reddit
+          // post with just a DASH fallback_url is video-only and must stay in
+          // `videoOnly` (requiresMux), never be labelled "with sound".
+          videoAudio,
           videoOnly,
           audioOnly,
           subtitles: [],
@@ -1509,10 +1553,10 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
       }).catch(() => null);
       const vHtml = vRes?.ok ? await vRes.text() : '';
       const markerIdx = vHtml.indexOf('window.playerConfig');
+      let cfg = null;
       if (markerIdx !== -1) {
         const braceIdx = vHtml.indexOf('{', markerIdx);
         const rawJson = braceIdx !== -1 ? extractBalancedJson(vHtml, braceIdx) : '';
-        let cfg = null;
         if (rawJson) {
           try {
             cfg = JSON.parse(rawJson);
@@ -1520,121 +1564,123 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
             cfg = null;
           }
         }
-        if (cfg?.video) {
-          const title = cfg.video.title || `Vimeo_${vid}`;
-          const durationSec = Number(cfg.video.duration || 0);
-          const progressive = cfg.request?.files?.progressive || [];
-          const hlsCdns = cfg.request?.files?.hls?.cdns || {};
-          const firstCdn = Object.values(hlsCdns)[0] || {};
-          const hlsUrl = firstCdn.avc_url || firstCdn.url || '';
-          const streamSpecs =
-            progressive.length > 0
-              ? progressive.map((p) => ({
-                  h: Number(p.height || 720),
-                  fps: p.fps || 24,
-                  url: p.url,
-                  isHls: false,
-                }))
-              : (cfg.request?.files?.dash?.streams || [
-                  { quality: '720p', fps: 24 },
-                  { quality: '360p', fps: 24 },
-                ]).map((s) => ({
-                  h: parseInt(s.quality, 10) || 720,
-                  fps: s.fps || 24,
-                  url: hlsUrl,
-                  isHls: true,
-                }));
+      }
+      if (cfg?.video) {
+        const title = cfg.video.title || `Vimeo_${vid}`;
+        const durationSec = Number(cfg.video.duration || 0);
+        const progressive = (cfg.request?.files?.progressive || []).filter(
+          (p) => p?.url && /^https?:\/\//i.test(String(p.url))
+        );
+        const hlsCdns = cfg.request?.files?.hls?.cdns || {};
+        const firstCdn = Object.values(hlsCdns)[0] || {};
+        const hlsUrl = firstCdn.avc_url || firstCdn.url || '';
 
-          const videoAudio = streamSpecs
-            .sort((a, b) => b.h - a.h)
-            .map((s, idx) => {
-              const tier = classifyResolutionTier(0, s.h, `${s.h}p`);
-              const dlName = buildSafeDownloadFileName(title, `${s.h}p`, 'mp4');
-              return {
-                formatId: `vm-${s.h}-${idx}`,
-                formatSelector: `vimeo_${s.h}p`,
-                label: `${tier.title} — Direct Stream (Video + Audio)`,
-                qualityKey: tier.key,
-                qualityTitle: tier.title,
-                qualitySub: s.isHls ? 'HLS Stream' : 'Direct MP4',
-                height: s.h,
-                fps: s.fps,
-                formatExt: 'mp4',
-                hasAudio: true,
-                hasVideo: true,
-                requiresMux: false,
-                badge: 'Vimeo HD',
-                sizeBytes: null,
-                directCdnUrl: s.url,
-                streamUrl: s.isHls
-                  ? `/api/v1/stream/proxy?url=${encodeURIComponent(s.url)}`
-                  : wrapDirectPassThroughUrl(s.url, dlName, healedUrl),
-              };
-            });
+        // Progressive MP4s are real (video+audio) files. DASH/HLS variants
+        // share ONE manifest URL, so they must produce exactly ONE entry —
+        // duplicating the same HLS URL as "720p" and "360p" was a lie.
+        const streamSpecs = progressive.length
+          ? progressive.map((p) => ({
+              h: Number(p.height || 720),
+              fps: p.fps || 24,
+              url: String(p.url),
+              isHls: false,
+              w: Number(p.width || 0),
+            }))
+          : hlsUrl
+          ? [{ h: Number(cfg.video.height || 720), fps: 24, url: hlsUrl, isHls: true, w: 0 }]
+          : [];
 
-          const subtitles = (cfg.request?.text_tracks || []).map((t) => {
-            const absTrack = t.url.startsWith('http')
-              ? t.url
+        if (streamSpecs.length === 0) {
+          throw new AppError(
+            422,
+            'EXTRACTION_FAILED',
+            'Vimeo did not return any playable progressive or HLS stream for this video.'
+          );
+        }
+
+        const videoAudio = streamSpecs
+          .sort((a, b) => b.h - a.h)
+          .map((s, idx) => {
+            const tier = classifyResolutionTier(s.w, s.h, s.h >= 1000 ? `${s.h}p` : '');
+            const dlName = buildSafeDownloadFileName(title, s.isHls ? 'HLS' : `${s.h}p`, 'mp4');
+            return {
+              formatId: `vm-${s.h}-${idx}`,
+              formatSelector: s.isHls ? 'vimeo_hls' : `vimeo_${s.h}p`,
+              label: s.isHls
+                ? `${s.h}p HLS (Video + Audio) — Direct Stream`
+                : `${tier.title} — Direct MP4 (Video + Audio)`,
+              qualityKey: tier.key,
+              qualityTitle: tier.title,
+              qualitySub: s.isHls ? 'HLS Stream' : 'Direct MP4',
+              height: s.h,
+              fps: s.fps,
+              formatExt: s.isHls ? 'ts' : 'mp4',
+              hasAudio: true,
+              hasVideo: true,
+              requiresMux: false,
+              badge: 'Vimeo HD',
+              sizeBytes: null,
+              directCdnUrl: s.url,
+              streamUrl: s.isHls
+                ? buildSignedStreamPath(
+                    `/api/v1/stream/hls-download/${encodeURIComponent(dlName)}`,
+                    s.url,
+                    { referer: healedUrl }
+                  )
+                : wrapDirectPassThroughUrl(s.url, dlName, healedUrl),
+            };
+          });
+
+        const subtitles = (cfg.request?.text_tracks || [])
+          .filter((t) => t?.url)
+          .map((t) => {
+            const absTrack = String(t.url).startsWith('http')
+              ? String(t.url)
               : `https://player.vimeo.com${t.url}`;
             return {
               lang: t.lang || 'en',
               label: `${t.label || t.lang || 'Subtitle'} (VTT)`,
               ext: 'vtt',
-              downloadUrl: `/api/v1/stream/subtitle?lang=${encodeURIComponent(
-                t.lang || 'en'
-              )}&url=${encodeURIComponent(absTrack)}`,
+              downloadUrl: buildSignedStreamPath('/api/v1/stream/subtitle', absTrack, {
+                lang: t.lang || 'en',
+              }),
             };
           });
 
-          const bestPreview = progressive[0]?.url || hlsUrl;
-          return {
-            extractorTier: 'Pure Node.js Vimeo Player Stream Engine',
-            platform,
-            canonicalUrl: healedUrl,
-            media: {
-              id: String(cfg.video.id || vid),
-              title,
-              uploader: cfg.video.owner?.name || 'Vimeo Creator',
-              durationSeconds: durationSec,
-              durationText: formatDurationSeconds(durationSec),
-              viewCount: null,
-              viewCountText: 'Vimeo Verified',
-              thumbnailUrl: cfg.video.thumbnail_url || '',
-              maxResolutionLabel: videoAudio[0]?.qualityTitle || '720p HD',
-              estimatedBestSizeBytes: null,
-              isAdult: false,
-              previewPlayer: {
-                mode: progressive[0]?.url ? 'direct_range_proxy' : 'hls_proxy',
-                streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(bestPreview)}`,
-              },
+        const bestPreview = videoAudio[0]?.directCdnUrl || '';
+        return {
+          extractorTier: 'Pure Node.js Vimeo Player Stream Engine',
+          platform,
+          canonicalUrl: healedUrl,
+          media: {
+            id: String(cfg.video.id || vid),
+            title,
+            uploader: cfg.video.owner?.name || 'Vimeo Creator',
+            durationSeconds: durationSec,
+            durationText: formatDurationSeconds(durationSec),
+            viewCount: null,
+            viewCountText: '',
+            thumbnailUrl: cfg.video.thumbnail_url || '',
+            maxResolutionLabel: videoAudio[0]
+              ? `${videoAudio[0].height}p${videoAudio[0].formatExt === 'ts' ? ' HLS' : ''}`
+              : '',
+            estimatedBestSizeBytes: null,
+            isAdult: false,
+            previewPlayer: {
+              mode: progressive.length ? 'direct_range_proxy' : 'hls_proxy',
+              streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', bestPreview),
             },
-            streams: {
-              videoAudio,
-              videoOnly: [],
-              audioOnly: [
-                {
-                  formatId: 'vm-audio',
-                  formatSelector: 'vimeo_audio',
-                  label: 'Audio Track — Direct Stream',
-                  qualityKey: 'audio_mp3_320',
-                  qualityTitle: 'Audio Stream',
-                  qualitySub: 'Direct Stream',
-                  height: null,
-                  fps: null,
-                  formatExt: 'mp3',
-                  hasAudio: true,
-                  hasVideo: false,
-                  badge: 'Audio',
-                  sizeBytes: null,
-                  directCdnUrl: bestPreview,
-                  streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(bestPreview)}`,
-                },
-              ],
-              subtitles,
-            },
-            folderItems: [],
-          };
-        }
+          },
+          streams: {
+            videoAudio,
+            videoOnly: [],
+            // Vimeo's progressive files are muxed: there is no separate audio
+            // rendition, so an "audio only" entry would be a duplicate lie.
+            audioOnly: [],
+            subtitles,
+          },
+          folderItems: [],
+        };
       }
     }
   }
@@ -1692,9 +1738,21 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
           if (trJson?.url) {
             const title = sound.title || 'SoundCloud Track';
             const durationSec = Math.round(Number(sound.duration || 0) / 1000);
+            // HONEST BITRATE: the progressive transcoding SoundCloud hands out
+            // is NOT always 320 kbps (commonly 128 kbps "sq"). Read the real
+            // preset/quality instead of advertising a made-up 320 kbps.
+            const preset = String(prog?.preset || '').toLowerCase();
+            const quality = String(prog?.quality || '').toLowerCase();
+            const bitrateKbps =
+              /hq$/.test(quality) || /mp3_1_/.test(preset)
+                ? 256
+                : /mp3_0_1|sq$/.test(preset + quality)
+                ? 128
+                : 0;
+            const bitrateLabel = bitrateKbps > 0 ? `${bitrateKbps}kbps` : 'Direct';
             const passUrl = wrapDirectPassThroughUrl(
               trJson.url,
-              buildSafeDownloadFileName(title, '320kbps', 'mp3'),
+              buildSafeDownloadFileName(title, bitrateLabel, 'mp3'),
               healedUrl
             );
             return {
@@ -1710,12 +1768,13 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
                 viewCount: Number(sound.playback_count || 0),
                 viewCountText: `${Number(sound.playback_count || 0).toLocaleString()} plays`,
                 thumbnailUrl: (sound.artwork_url || '').replace('-large', '-t500x500'),
-                maxResolutionLabel: 'MP3 Direct Audio',
+                maxResolutionLabel:
+                  bitrateKbps > 0 ? `MP3 ${bitrateKbps}kbps` : 'MP3 (upstream bitrate)',
                 estimatedBestSizeBytes: null,
                 isAdult: false,
                 previewPlayer: {
                   mode: 'direct_range_proxy',
-                  streamUrl: `/api/v1/stream/proxy?url=${encodeURIComponent(trJson.url)}`,
+                  streamUrl: buildSignedStreamPath('/api/v1/stream/proxy', trJson.url),
                 },
               },
               streams: {
@@ -1725,9 +1784,12 @@ async function tryDedicatedSocialApiExtractors(healedUrl, platform, cookieHeader
                   {
                     formatId: 'sc-mp3-direct',
                     formatSelector: 'soundcloud_mp3',
-                    label: 'High Quality Direct MP3 — PC IDM / Chrome Download',
-                    qualityKey: 'audio_mp3_320',
-                    qualityTitle: 'MP3 Studio',
+                    label:
+                      bitrateKbps > 0
+                        ? `${bitrateLabel} Direct MP3 — PC IDM / Chrome Download`
+                        : 'Direct MP3 (upstream bitrate) — PC IDM / Chrome Download',
+                    qualityKey: bitrateKbps > 0 ? `audio_mp3_${bitrateKbps}` : 'audio_mp3_direct',
+                    qualityTitle: bitrateKbps > 0 ? `MP3 ${bitrateKbps}kbps` : 'MP3 (upstream bitrate)',
                     qualitySub: 'Direct MP3',
                     height: null,
                     fps: null,

@@ -71,9 +71,10 @@ export function trackBackendTxRxMiddleware(req, res, next) {
   activeHttpConnections += 1;
   currentBucket().reqs += 1;
 
+  // Only REAL, declared request bytes are counted. An unknown request body is
+  // 0 bytes, never an invented 380-byte average.
   const declaredIn = Number(req.headers['content-length'] || 0);
-  if (declaredIn > 0) recordRxBytes(declaredIn);
-  else recordRxBytes(380);
+  if (Number.isFinite(declaredIn) && declaredIn > 0) recordRxBytes(declaredIn);
 
   const origWrite = res.write.bind(res);
   const origEnd = res.end.bind(res);
@@ -86,10 +87,9 @@ export function trackBackendTxRxMiddleware(req, res, next) {
   };
 
   res.end = function patchedEnd(chunk, ...rest) {
+    // Only bytes that are actually written are counted (no invented 240 B).
     if (chunk && typeof chunk !== 'function') {
       recordTxBytes(Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk)));
-    } else {
-      recordTxBytes(240);
     }
     return origEnd(chunk, ...rest);
   };
@@ -279,6 +279,23 @@ export const DEFAULT_ENGINE_PREFERENCES = {
 
 export const runtimeEnginePreferences = { ...DEFAULT_ENGINE_PREFERENCES };
 
+// Fields that expose server deployment detail (a filesystem path or an
+// internal proxy URL). They are admin-only and MUST be stripped from every
+// public response (M6).
+export const SENSITIVE_ENGINE_PREFERENCE_KEYS = Object.freeze([
+  'customWindowsIdmPath',
+  'outboundProxyUrl',
+  'preferredTeraboxHost',
+  'browserCookieSource',
+]);
+
+/** Public-safe copy of the runtime engine preferences (no paths/proxies). */
+export function getPublicEnginePreferences() {
+  const out = { ...runtimeEnginePreferences };
+  for (const key of SENSITIVE_ENGINE_PREFERENCE_KEYS) delete out[key];
+  return out;
+}
+
 export function updateRuntimeEnginePreferences(patch = {}, { fromStartupHydration = false } = {}) {
   if (patch.idmConnections !== undefined) {
     runtimeEnginePreferences.idmConnections = Math.min(32, Math.max(1, Number(patch.idmConnections) || 32));
@@ -384,7 +401,8 @@ export function getLiveTrafficTelemetry(dbHealth = {}) {
     totalCacheHits,
     queuedBatchWrites: analyticsBatchQueue.length,
     databasePool: dbHealth,
-    enginePreferences: { ...runtimeEnginePreferences },
+    // Public telemetry must not leak server paths / proxy config either.
+    enginePreferences: getPublicEnginePreferences(),
     timeline: history,
     timestamp: new Date().toISOString(),
   };
@@ -402,6 +420,8 @@ export function getBackendTrafficSnapshot(dbHealth = {}) {
     coalescedHits: tel.totalCoalescedHits,
     cacheEntries: tel.cacheEntriesCount,
     writeBatchFlushes: writeBatchFlushesCount,
-    avgLatencyMs: Number(emaLatencyMs.toFixed(2)),
+    // Real measured request latency only; `null` until at least one request
+    // has actually completed (0 would look like a fabricated "perfect" number).
+    avgLatencyMs: latencySamples > 0 ? Number(emaLatencyMs.toFixed(2)) : null,
   };
 }

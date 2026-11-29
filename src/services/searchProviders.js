@@ -127,7 +127,8 @@ export function mapArchiveOrgPayload(payload, query) {
         viewCount: Number(d.downloads || 0),
         viewCountText: formatViews(d.downloads),
         thumbnailUrl: `https://archive.org/services/img/${d.identifier}`,
-        platformId: 'archiveorg',
+        // The registry id for archive.org is `archive_cinema`.
+        platformId: 'archive_cinema',
         platformName: 'Internet Archive',
         source: 'archiveorg',
       };
@@ -198,7 +199,7 @@ export const SEARCH_PROVIDERS = [
   {
     id: 'archiveorg',
     label: 'Internet Archive',
-    platformId: 'archiveorg',
+    platformId: 'archive_cinema',
     buildUrl: (query, limit) => {
       const qs = new URLSearchParams();
       qs.set('q', `${query} AND mediatype:(movies)`);
@@ -274,7 +275,9 @@ export async function runProvider(provider, { query, limit, timeoutMs = SEARCH_S
       );
     }
 
-    const json = await res.json();
+    // A malformed JSON body from ONE provider must not blow up the search.
+    const json = await res.json().catch(() => null);
+    if (!json) throw new Error(`${provider.label} returned an unreadable JSON body`);
     const items = provider.map(json, query).filter((item) => item && item.url);
     return {
       id: provider.id,

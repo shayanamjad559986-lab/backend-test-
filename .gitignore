@@ -2,6 +2,17 @@
 .env
 .env.local
 .env.*.local
+.env.production
+.env.development
+# every .env.* is ignored EXCEPT the committed templates/tests
+.env.*
+!.env.example
+!.env.test
+
+# Runtime storage (downloads, vault archives, temp streams)
+storage/vault/
+storage/tmp/
+storage/
 
 # Dependencies & build output
 node_modules/

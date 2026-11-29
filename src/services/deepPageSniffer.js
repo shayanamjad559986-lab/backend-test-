@@ -25,6 +25,13 @@ function decodeEscapes(raw) {
     .trim();
 }
 
+function logIframeSkip(host, pageUrl) {
+  // Debug-only breadcrumb: no page content, no URL params, no secrets.
+  if (String(process.env.DEBUG_DEEP_SNIFFER || '') === '1') {
+    console.debug('[deepPageSniffer] skipped non-video iframe', { host, page: String(pageUrl).slice(0, 120) });
+  }
+}
+
 function normalizeCandidate(rawUrl, baseUrl) {
   let candidate = decodeEscapes(rawUrl);
   if (!candidate) return '';
@@ -271,8 +278,16 @@ export async function sniffEmbeddedStreamFromWebPage(pageUrl, cookieHeader = '')
   if (knownEmbed) {
     return { kind: 'iframe_embed', targetUrl: knownEmbed, pageTitle, pageThumb };
   }
+  // Any first iframe used to be treated as THE video, so ad/tracker/cookie
+  // iframes broke extraction. Only a recognised video-embed host is accepted.
   if (iframeCandidates[0]) {
-    return { kind: 'iframe_embed', targetUrl: iframeCandidates[0], pageTitle, pageThumb };
+    let host = '';
+    try {
+      host = new URL(iframeCandidates[0]).hostname.toLowerCase();
+    } catch {
+      host = '';
+    }
+    logIframeSkip(host || 'unknown', pageUrl);
   }
 
   // 4. Last resort: a player/page URL reference (e.g. /embed/xyz, /player.php?id=)

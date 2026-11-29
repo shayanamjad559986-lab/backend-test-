@@ -25,6 +25,7 @@ import {
   clearAdminIpLockout,
   requirePadlockGate1Ticket,
   requireSuperAdminAuth,
+  requireFreshTotp,
 } from '../middleware/securityMiddleware.js';
 import {
   resetPlatformsToCanonical,
@@ -66,8 +67,10 @@ adminRouter.post(
     const admins = await sqlQuery('SELECT * FROM admin_users LIMIT 1');
     const masterAdmin = admins[0];
 
-    const pinValid = masterAdmin && (await verifySecretHash(submittedPin, masterAdmin.pin_hash));
+    const pinValid = Boolean(masterAdmin) && (await verifySecretHash(submittedPin, masterAdmin.pin_hash));
     if (!pinValid) {
+      // recordAdminFailureAndBanOnThirdStrike() always throws (401 or 429), so
+      // a failed keypad PIN can never fall through to ticket issuance.
       await recordAdminFailureAndBanOnThirdStrike(
         req.clientIp,
         req.headers['user-agent'],
@@ -116,10 +119,14 @@ adminRouter.post(
     );
     const adminRow = rows[0];
 
-    const passwordOk = adminRow && (await verifySecretHash(password, adminRow.password_hash));
-    const totpOk = adminRow && verifyTotp2FA(totpCode, adminRow.totp_secret);
+    // Undefined rows (unknown identifier) MUST fail closed: `adminRow && ...`
+    // would otherwise be `undefined`, and `!passwordOk` on an undefined row has
+    // previously been able to fall through into the success path.
+    const passwordOk = Boolean(adminRow) && (await verifySecretHash(password, adminRow.password_hash));
+    const totpOk = Boolean(adminRow) && verifyTotp2FA(totpCode, adminRow.totp_secret);
 
-    if (!passwordOk || !totpOk) {
+    if (!adminRow || !passwordOk || !totpOk) {
+      // Always throws (401 or 429) — never continue into the authenticated path.
       await recordAdminFailureAndBanOnThirdStrike(
         req.clientIp,
         req.headers['user-agent'],
@@ -946,6 +953,7 @@ adminRouter.get(
 
 adminRouter.post(
   '/security/unlock-ip',
+  requireFreshTotp,
   asyncHandler(async (req, res) => {
     const targetIp = String(req.body?.ip || req.clientIp);
     await clearAdminIpLockout(targetIp);
@@ -958,6 +966,7 @@ adminRouter.post(
 // ============================================================================
 adminRouter.post(
   '/system/reset-platforms',
+  requireFreshTotp,
   asyncHandler(async (req, res) => {
     const result = await resetPlatformsToCanonical();
     clearReadThroughCache('sql:active_platforms');
@@ -973,6 +982,7 @@ adminRouter.post(
 
 adminRouter.post(
   '/system/reset-database',
+  requireFreshTotp,
   asyncHandler(async (req, res) => {
     const result = await resetDatabaseToFactory();
     clearReadThroughCache();

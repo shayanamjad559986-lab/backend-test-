@@ -77,9 +77,12 @@ deliberately strict and it also applies to `127.0.0.1` in development:
   In standby mode (no MySQL) the counter lives in memory, so restarting
   the backend clears the lock.
 
-The dev admin PIN/password/TOTP are generated on every backend start and
-printed **once** in the backend's own terminal — never in the frontend,
-never in git. If you missed them, restart the backend.
+If you don't set `ADMIN_MASTER_PIN` / `ADMIN_MASTER_EMAIL` /
+`ADMIN_MASTER_PASSWORD` / `ADMIN_TOTP_SECRET`, development mode generates a
+random identity for that process only. It is **never printed** and never
+written to disk (printing credentials to a terminal is a leak: terminals end
+up in log files and CI transcripts). Set the four variables in `.env` if you
+need to log in as master admin.
 
 ## Factory reset
 
@@ -88,9 +91,63 @@ tables and re-imports the canonical SQL seed — including when the
 tables exist but are empty — so the master admin is recreated from
 `.env` on every reset.
 
+## Network exposure (HOST / ALLOW_DEV_NONLOOPBACK)
+
+The backend enforces a closed-by-default bind policy:
+
+- **`HOST=127.0.0.1` (recommended, and the default in `.env.example`)** —
+  only nginx on the same host can reach the app. This is what production
+  uses: nginx terminates TLS, sets `X-Real-IP` from `$remote_addr`, and Node
+  trusts proxied headers only because `TRUST_PROXY=loopback` limits it to the
+  loopback proxy.
+- **Unset `NODE_ENV` + non-loopback `HOST`** → boot is refused. A public
+  bind must be an explicit `NODE_ENV=production` decision.
+- **`NODE_ENV=development` + non-loopback `HOST`** → boot is refused unless
+  you also set `ALLOW_DEV_NONLOOPBACK=1`. Use that only for Docker/LAN
+  experiments; dev defaults are not safe for the internet.
+- **`NODE_ENV=production`** always requires real (non-placeholder) secrets:
+  `JWT_ADMIN_SECRET`, `JWT_USER_SECRET`, `PADLOCK_TICKET_SECRET`,
+  `AES_256_VAULT_KEY` (exactly 64 hex chars), `DOWNLOAD_TICKET_SECRET`,
+  `ADMIN_TOTP_SECRET` (base32), and a real `ADMIN_MASTER_EMAIL` /
+  `ADMIN_MASTER_PASSWORD` / 6-digit `ADMIN_MASTER_PIN`.
+- `TRUST_PROXY` defaults to `loopback`; never set `TRUST_PROXY=true` on a
+  host reachable directly from the internet — a client could then spoof
+  `X-Forwarded-For` and evade the per-IP lockout and daily quota.
+
 ## Production notes
 
-- `nginx/ultradownloader.conf` serves `ultradownloader.pro` and proxies
-  `/api/` to `127.0.0.1:4000`.
-- `ecosystem.config.cjs` runs the app as `ultradownloader-backend` under PM2.
+- `nginx/ultradownloader.conf` serves `ultradownloader.pro`, redirects :80 →
+  :443, and proxies `/api/` to `127.0.0.1:4000`.
+- `ecosystem.config.cjs` runs the app as `ultradownloader-backend` under PM2,
+  bound to `HOST=127.0.0.1` on purpose. `PORT`, database settings and every
+  secret come from `.env`.
 - Never commit `.env` (see `.gitignore`); `.env.example` holds placeholders only.
+
+## Known limitations (honest caveats)
+
+These are real, deliberately-scoped limitations — not hidden TODOs:
+
+1. **Live-network tests are skipped offline.** `SKIP_LIVE_TESTS=1` skips 6
+   tests that hit real upstreams (YouTube, TeraBox, Vimeo, PeerTube,
+   SoundCloud, Dailymotion). They are genuine end-to-end checks and cannot
+   pass in a network-isolated sandbox. Everything security-critical has an
+   offline test.
+2. **Extractors follow upstreams, and upstreams change.** YouTube, TeraBox and
+   Vimeo can change their client payloads or signing at any time. The code
+   returns `EXTRACTION_FAILED` / `TERABOX_STREAM_UNAVAILABLE` honestly instead
+   of inventing a URL — but a platform change will still need a code update.
+3. **Login-walled platforms are not extracted.** Instagram, Facebook and the
+   other 19 `login-walled` platforms require an account; they are marked
+   `supportsDownload: false` on purpose. No fake extractor exists for them.
+4. **Schema migrations are additive only.** `schema_migrations` tracks the
+   canonical version and adds missing indexes/columns. There is no automated
+   rollback: restore a backup to step backwards.
+5. **`AES_256_VAULT_KEY` rotation is manual.** Changing the key makes existing
+   encrypted cookies undecryptable; re-enter them after a rotation.
+6. **Stream tickets are stateless JWTs.** Logout revokes a JWT via a
+   revocation list, but an already-issued short-lived (≤1 h) download/stream
+   ticket stays valid until it expires. Keep `DOWNLOAD_TICKET_TTL_SECONDS` and
+   the padlock TTL short.
+7. **Standby mode is single-process.** The in-memory store exists per process.
+   Run exactly one PM2 instance (as `ecosystem.config.cjs` does) until MySQL is
+   available; multi-instance deployments must have MySQL up.

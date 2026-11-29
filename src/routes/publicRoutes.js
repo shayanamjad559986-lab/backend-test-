@@ -24,6 +24,7 @@ function looksLikeUrl(value) {
 import {
   hashSecret,
   verifySecretHash,
+  dummyBcryptCompare,
   signUserAccessToken,
   encryptVaultSecret,
   revokeToken,
@@ -51,6 +52,7 @@ import {
   createDownloadTicket,
   serveTicketDownload,
 } from '../services/fileDownloadService.js';
+import { buildSignedStreamPath } from '../services/streamTickets.js';
 import { listLibraryFiles } from '../data/downloadLibrary.js';
 import {
   createManagedDownloadJob,
@@ -82,6 +84,7 @@ import {
   enqueueAnalyticsWrite,
   getBackendTrafficSnapshot,
   runtimeEnginePreferences,
+  getPublicEnginePreferences,
   updateRuntimeEnginePreferences,
   resetRuntimeEnginePreferences,
   clearReadThroughCache,
@@ -163,7 +166,7 @@ publicRouter.get(
       database,
       binaries,
       traffic: getBackendTrafficSnapshot(),
-      enginePreferences: runtimeEnginePreferences,
+      enginePreferences: getPublicEnginePreferences(),
       liveRamCardsCount: getAllVolatileCards().length,
       uptimeSeconds: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
@@ -182,7 +185,7 @@ publicRouter.get(
       traffic: getBackendTrafficSnapshot(),
       database,
       binaries,
-      enginePreferences: runtimeEnginePreferences,
+      enginePreferences: getPublicEnginePreferences(),
       liveRamCardsCount: getAllVolatileCards().length,
       uptimeSeconds: Math.round(process.uptime()),
     });
@@ -200,7 +203,7 @@ publicRouter.get(
       () => [{ cnt: 0 }]
     );
     return sendSuccess(res, {
-      enginePreferences: runtimeEnginePreferences,
+      enginePreferences: getPublicEnginePreferences(),
       windowsIdm: getWindowsIdmStatus(),
       savedCookiesCount: Number(countRows[0]?.cnt || 0),
     });
@@ -240,7 +243,8 @@ publicRouter.get(
     return sendSuccess(res, {
       diagnostics,
       binaries,
-      windowsIdm: getWindowsIdmStatus(),
+      // Admin-only route: full paths are allowed here.
+      windowsIdm: getWindowsIdmStatus({ includePaths: true }),
       traffic: getBackendTrafficSnapshot(diagnostics),
     });
   })
@@ -360,7 +364,7 @@ publicRouter.get(
       platforms: filteredPlatforms,
       adWaterfallConfig,
       settings,
-      enginePreferences: runtimeEnginePreferences,
+      enginePreferences: getPublicEnginePreferences(),
       traffic: getBackendTrafficSnapshot(),
     });
   })
@@ -370,20 +374,44 @@ publicRouter.get(
 publicRouter.post(
   '/auth/register',
   asyncHandler(async (req, res) => {
+    // Password policy: 12+ characters, upper+lower+digit (H4).
     const schema = z.object({
       fullName: z.string().min(2).max(120),
       email: z.string().email().max(190),
-      password: z.string().min(6).max(128),
+      password: z
+        .string()
+        .min(12)
+        .max(128)
+        .regex(/[a-z]/, 'must contain a lowercase letter')
+        .regex(/[A-Z]/, 'must contain an uppercase letter')
+        .regex(/\d/, 'must contain a digit'),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Provide a valid full name, email, and 6+ character password.');
+      const detail = parsed.error.issues[0]?.message || '';
+      throw new AppError(
+        400,
+        'WEAK_PASSWORD',
+        `Password must be at least 12 characters and include an uppercase letter, a lowercase letter, and a digit.${
+          detail ? ` (${detail})` : ''
+        }`
+      );
     }
 
     const emailLower = parsed.data.email.trim().toLowerCase();
     const existing = await sqlQuery('SELECT id FROM users WHERE email = ?', [emailLower]);
+
+    // Duplicate register must NOT disclose that the account exists (no 409
+    // oracle, no account created, no token issued). The caller gets the same
+    // 200 shape as a successful registration, but no credentials.
     if (existing.length > 0) {
-      throw new AppError(409, 'EMAIL_EXISTS', 'An account with this email already exists.');
+      logAnalyticsEvent(req.websiteProjectId, 'register_duplicate_blocked', null, {});
+      return sendSuccess(res, {
+        registered: false,
+        user: null,
+        message:
+          'If this email can be registered, you will receive a confirmation. Use "Sign in" if you already have an account.',
+      });
     }
 
     const user = {
@@ -416,7 +444,12 @@ publicRouter.post(
     const password = String(req.body?.password || '');
     const rows = await sqlQuery('SELECT * FROM users WHERE email = ?', [emailLower]);
     const row = rows[0];
-    if (!row || !(await verifySecretHash(password, row.password_hash))) {
+    // Constant-work comparison: an unknown email still pays one bcrypt compare,
+    // so response timing cannot be used to enumerate accounts (H4).
+    const passwordOk = row
+      ? await verifySecretHash(password, row.password_hash)
+      : await dummyBcryptCompare(password);
+    if (!row || !passwordOk) {
       throw new AppError(401, 'UNAUTHORIZED', 'Invalid email or password.');
     }
 
@@ -498,11 +531,26 @@ publicRouter.post(
     if (!url) throw new AppError(400, 'VALIDATION_ERROR', 'Video URL is required.');
     validateSafeExternalUrlSync(url);
 
+    // Share data is attacker-controlled and rendered to other visitors:
+    // the thumbnail must be a real http(s) URL (or our own signed path), and
+    // the title is plain text only (no markup / control characters).
     const rawThumb = String(req.body?.thumbnailUrl || '').trim();
-    const safeThumb =
-      !rawThumb || rawThumb.startsWith('/api/v1/') || /^https?:\/\//i.test(rawThumb)
-        ? rawThumb
-        : '';
+    let safeThumb = '';
+    if (rawThumb) {
+      if (rawThumb.startsWith('/api/v1/stream/')) {
+        safeThumb = rawThumb;
+      } else if (/^https?:\/\//i.test(rawThumb)) {
+        try {
+          const u = new URL(rawThumb);
+          safeThumb = ['http:', 'https:'].includes(u.protocol) ? u.toString() : '';
+        } catch {
+          safeThumb = '';
+        }
+      }
+    }
+
+    const rawShareTitle = String(req.body?.title || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    const safeTitle = (rawShareTitle || rawUrl).slice(0, 300);
 
     const existing = await sqlQuery(
       'SELECT id FROM user_favorites WHERE user_id = ? AND video_url = ?',
@@ -753,6 +801,8 @@ publicRouter.get(
   })
 );
 
+// Every /stream/* target is validated inside the service: signed ticket or a
+// whitelisted upstream host (see streamProxyService.js).
 publicRouter.get(
   '/stream/terabox-direct',
   asyncHandler(async (req, res) => {
@@ -782,7 +832,7 @@ publicRouter.get(
 );
 
 // Same handler with a real file name in the path so IDM's browser monitor
-// instantly recognises the extension (e.g. `/stream/direct-download/Movie_720p.mp4`).
+// instantly recognises the extension (e.g. `/stream/hls-download/Movie_720p.mp4`).
 publicRouter.get(
   '/stream/hls-download/:fileHint',
   asyncHandler(async (req, res) => {
@@ -864,6 +914,7 @@ publicRouter.delete(
 // Batch Toolbar Actions: `clean`, `delete_all`, `delete_completed`
 publicRouter.post(
   '/downloads/batch',
+  requireRegisteredUser,
   asyncHandler(async (req, res) => {
     const action = String(req.body?.action || 'delete_all');
     const jobs = await batchControlDownloadJobs(req.user, action);
@@ -974,12 +1025,18 @@ publicRouter.get(
       return streamLocalFileWithRange(req, res, rawJob.local_output_path, mime, rawJob.file_name);
     }
     if (rawJob.stream_url) {
+      // H3 — redirects are restricted to our own /api/v1/stream/ paths or an
+      // absolute URL that passes the SSRF guard. A stored `//evil.com` or
+      // `javascript:` value must never be echoed back as a Location header.
       const sUrl = String(rawJob.stream_url).trim();
-      if (sUrl.startsWith('/api/v1/stream/') && !sUrl.startsWith('//')) {
+      if (sUrl.startsWith('/')) {
+        if (!sUrl.startsWith('/api/v1/stream/') || sUrl.startsWith('//')) {
+          throw new AppError(400, 'INVALID_REDIRECT', 'Stored stream URL is not an UltraDownloader stream path.');
+        }
         return res.redirect(302, sUrl);
       }
-      await assertSafeOutboundUrl(sUrl, { performDnsCheck: true });
-      return res.redirect(302, sUrl);
+      const safe = await assertSafeOutboundUrl(sUrl, { performDnsCheck: true });
+      return res.redirect(302, safe.toString());
     }
     throw new AppError(404, 'DOWNLOAD_NOT_FOUND', 'Stream target unavailable.');
   })
@@ -1099,7 +1156,7 @@ publicRouter.post(
     validateSafeExternalUrlSync(rawUrl);
 
     const rawStreamUrl = String(req.body?.streamUrl || '').trim();
-    let streamUrl = `/api/v1/stream/live-pipe?url=${encodeURIComponent(rawUrl)}`;
+    let streamUrl = buildSignedStreamPath('/api/v1/stream/live-pipe', rawUrl);
     if (rawStreamUrl) {
       if (rawStreamUrl.startsWith('/api/v1/stream/') && !rawStreamUrl.startsWith('//')) {
         streamUrl = rawStreamUrl;
@@ -1109,11 +1166,26 @@ publicRouter.post(
       }
     }
 
+    // Share data is attacker-controlled and rendered to other visitors:
+    // the thumbnail must be a real http(s) URL (or our own signed path), and
+    // the title is plain text only (no markup / control characters).
     const rawThumb = String(req.body?.thumbnailUrl || '').trim();
-    const safeThumb =
-      !rawThumb || rawThumb.startsWith('/api/v1/') || /^https?:\/\//i.test(rawThumb)
-        ? rawThumb
-        : '';
+    let safeThumb = '';
+    if (rawThumb) {
+      if (rawThumb.startsWith('/api/v1/stream/')) {
+        safeThumb = rawThumb;
+      } else if (/^https?:\/\//i.test(rawThumb)) {
+        try {
+          const u = new URL(rawThumb);
+          safeThumb = ['http:', 'https:'].includes(u.protocol) ? u.toString() : '';
+        } catch {
+          safeThumb = '';
+        }
+      }
+    }
+
+    const rawShareTitle = String(req.body?.title || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    const safeTitle = (rawShareTitle || rawUrl).slice(0, 300);
 
     const shortCode = uuidv4().replace(/-/g, '').slice(0, 7);
 
@@ -1123,7 +1195,7 @@ publicRouter.post(
       [
         shortCode,
         rawUrl,
-        String(req.body?.title || rawUrl).slice(0, 500),
+        safeTitle,
         String(req.body?.platformId || 'youtube').slice(0, 64),
         safeThumb.slice(0, 1024),
         String(req.body?.durationText || '').slice(0, 64),
@@ -1201,15 +1273,65 @@ publicRouter.get(
 );
 
 // 13. Event Tracker & Fake-404 Honeypot Trap Logger
+// Allow-listed analytics event names. An unknown name is rejected (400) so the
+// table cannot be flooded with arbitrary attacker-chosen strings, and `meta`
+// is limited to a <=1 KB, string-only object.
+const ALLOWED_ANALYTICS_EVENTS = new Set([
+  'page_view',
+  'app_visit',
+  'share_created',
+  'share_visit',
+  'seo_landing_visit',
+  'analysis_started',
+  'analysis_completed',
+  'download_started',
+  'download_completed',
+  'search_performed',
+  'favorite_added',
+  'vault_saved',
+  'ad_waterfall_click',
+  'search_executed',
+  'url_pasted',
+  'video_analyzed',
+]);
+const MAX_EVENT_META_BYTES = 1024;
+
 publicRouter.post(
   '/events/track',
   asyncHandler(async (req, res) => {
-    logAnalyticsEvent(
-      req.websiteProjectId,
-      String(req.body?.eventName || 'page_view'),
-      req.body?.platformId || null,
-      req.body?.meta || {}
-    );
+    const eventName = String(req.body?.eventName || 'page_view').trim();
+    if (!ALLOWED_ANALYTICS_EVENTS.has(eventName)) {
+      throw new AppError(
+        400,
+        'INVALID_EVENT_NAME',
+        `Event "${eventName.slice(0, 64)}" is not a recognised analytics event.`
+      );
+    }
+
+    const rawMeta = req.body?.meta;
+    let meta = {};
+    if (rawMeta !== undefined && rawMeta !== null) {
+      if (typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+        throw new AppError(400, 'INVALID_EVENT_META', 'Event meta must be a plain object.');
+      }
+      const keys = Object.keys(rawMeta);
+      if (keys.length > 20) {
+        throw new AppError(400, 'INVALID_EVENT_META', 'Event meta may contain at most 20 keys.');
+      }
+      for (const key of keys) {
+        const value = rawMeta[key];
+        if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+          throw new AppError(400, 'INVALID_EVENT_META', `Event meta value for "${key.slice(0, 32)}" must be a string, number, or boolean.`);
+        }
+      }
+      const serialized = JSON.stringify(rawMeta);
+      if (Buffer.byteLength(serialized, 'utf8') > MAX_EVENT_META_BYTES) {
+        throw new AppError(400, 'INVALID_EVENT_META', 'Event meta exceeds the 1 KB limit.');
+      }
+      meta = rawMeta;
+    }
+
+    logAnalyticsEvent(req.websiteProjectId, eventName, req.body?.platformId || null, meta);
     return sendSuccess(res, { tracked: true }, 201);
   })
 );

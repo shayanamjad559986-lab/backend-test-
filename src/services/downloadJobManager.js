@@ -7,6 +7,7 @@ import { sqlQuery } from '../db/database.js';
 import { AppError } from '../utils/errors.js';
 import { assertSafeOutboundUrl, normalizeCommonMirrorTypos } from '../security/antiSsrfGuard.js';
 import { analyzeMediaUrl, wrapDirectPassThroughUrl } from './extractorEngine.js';
+import { verifyStreamUrl } from './streamTickets.js';
 import { isTeraboxEcosystemUrl, downloadTeraboxFullVideoTurbo } from './teraboxEngine.js';
 import {
   downloadParallelIdmRangeStream,
@@ -30,6 +31,35 @@ function todayDateKey() {
 // (per logged-in account, counted from today's download_jobs rows). Throws
 // 429 DAILY_LIMIT_EXCEEDED when the limit is reached. Works in both MySQL
 // and standby modes: users are counted from SQL rows, guests from memory.
+export async function assertDailyDownloadAvailable({ userId = null, requesterIp = '' } = {}) {
+  const today = todayDateKey();
+  if (userId) {
+    const rows = await sqlQuery(
+      'SELECT COUNT(*) AS cnt FROM download_jobs WHERE user_id = ? AND created_at LIKE ?',
+      [userId, `${today}%`]
+    );
+    const todayCount = Number(rows[0]?.cnt || 0);
+    if (todayCount >= ENV.USER_DAILY_DOWNLOAD_LIMIT) {
+      throw new AppError(
+        429,
+        'DAILY_LIMIT_EXCEEDED',
+        `Daily download limit reached (${ENV.USER_DAILY_DOWNLOAD_LIMIT} downloads per day). Try again tomorrow.`
+      );
+    }
+    return { counted: todayCount, limit: ENV.USER_DAILY_DOWNLOAD_LIMIT };
+  }
+  const key = `${requesterIp || 'unknown'}:${today}`;
+  const used = guestDailyCounts.get(key) || 0;
+  if (used >= ENV.GUEST_DAILY_DOWNLOAD_LIMIT) {
+    throw new AppError(
+      429,
+      'DAILY_LIMIT_EXCEEDED',
+      `Guest daily download limit reached (${ENV.GUEST_DAILY_DOWNLOAD_LIMIT} downloads per day). Sign in for a higher limit.`
+    );
+  }
+  return { counted: used, limit: ENV.GUEST_DAILY_DOWNLOAD_LIMIT };
+}
+
 export async function checkAndRecordDailyDownload({ userId = null, requesterIp = '' } = {}) {
   const today = todayDateKey();
   if (userId) {
@@ -126,9 +156,19 @@ export async function resolveInstantDirectStreamPayload({
       directPassUrl.startsWith('/api/v1/stream/hls-download?')
     ) {
       const u = new URL(directPassUrl, 'http://127.0.0.1:4000');
-      const innerUrl = u.searchParams.get('url') || '';
-      if (!innerUrl) {
+      const innerRaw = u.searchParams.get('url') || '';
+      if (!innerRaw) {
         throw new AppError(400, 'INVALID_STREAM_URL', 'Stream proxy URL is missing upstream url.');
+      }
+      // Our own stream links carry a signed `v1.…` ticket; only raw URLs are
+      // verified directly (the signature already pins the upstream host).
+      const innerUrl = innerRaw.startsWith('v1.') ? verifyStreamUrl(innerRaw) : innerRaw;
+      if (!innerUrl) {
+        throw new AppError(
+          403,
+          'STREAM_TICKET_INVALID',
+          'This stream link is expired or was modified. Re-analyse the video to get a fresh link.'
+        );
       }
       const safeInner = await assertSafeOutboundUrl(innerUrl, { performDnsCheck: true });
       rawUpstreamUrl = safeInner.toString();
@@ -153,15 +193,38 @@ export async function resolveInstantDirectStreamPayload({
         ? [...(analyzed?.streams?.audioOnly || []), ...(analyzed?.streams?.videoAudio || [])]
         : [...(analyzed?.streams?.videoAudio || []), ...(analyzed?.streams?.audioOnly || [])];
 
-    const matched =
-      pool.find(
-        (s) =>
-          String(s.qualityTitle || '').toLowerCase() === String(qualityLabel || '').toLowerCase() ||
-          String(s.qualityKey || '').toLowerCase() === String(qualityLabel || '').toLowerCase()
-      ) || pool[0];
+    // Quality is honoured or the request FAILS — falling back to pool[0]
+    // silently downloaded a different resolution than the user picked.
+    const want = String(qualityLabel || '').trim().toLowerCase();
+    const wantHeight = /(\d{3,4})\s*p/.exec(want)?.[1] || '';
+    const exact = pool.find(
+      (s) =>
+        String(s.qualityTitle || '').toLowerCase() === want ||
+        String(s.qualityKey || '').toLowerCase() === want
+    );
+    const byHeight = wantHeight
+      ? pool.find((s) => Number(s.height) === Number(wantHeight))
+      : null;
+    const matched = exact || byHeight;
 
     if (!matched?.streamUrl) {
-      throw new AppError(422, 'STREAM_UNAVAILABLE', 'No direct stream available for download.');
+      const available = pool
+        .map((s) => s.qualityTitle || s.qualityKey)
+        .filter(Boolean)
+        .slice(0, 8);
+      throw new AppError(
+        422,
+        'QUALITY_NOT_AVAILABLE',
+        `The requested quality "${qualityLabel}" is not available for this video.${
+          available.length ? ` Available: ${available.join(', ')}.` : ''
+        }`,
+        { availableQualities: available }
+      );
+    }
+    if (want && matched && String(matched.qualityTitle || '').toLowerCase() !== want) {
+      // Return the ACTUALLY matched quality so the UI can never show a
+      // different label than what is being downloaded.
+      qualityLabel = String(matched.qualityTitle || matched.qualityKey || qualityLabel);
     }
     resolvedExt = matched.formatExt || resolvedExt;
     resolvedBytes = resolvedBytes || Number(matched.sizeBytes || 0);
@@ -194,8 +257,19 @@ async function cacheLocalFileIfRequested(jobId, rawUpstreamUrl, healedUrl, fileN
   activeProcesses.set(jobId, { abortController: ac, outputPath });
 
   try {
+    const isTerabox = isTeraboxEcosystemUrl(healedUrl);
+    if (!isTerabox && !rawUpstreamUrl) {
+      // Nothing to download: without a TeraBox share and without a direct
+      // upstream URL this job used to "complete" a 0-byte file.
+      throw new AppError(
+        422,
+        'STREAM_UNAVAILABLE',
+        'No downloadable upstream was resolved for this job — the server-side cache cannot start.'
+      );
+    }
+
     let size = 0;
-    if (isTeraboxEcosystemUrl(healedUrl)) {
+    if (isTerabox) {
       size = await downloadTeraboxFullVideoTurbo({
         sourceUrl: healedUrl,
         outputPath,
@@ -204,7 +278,7 @@ async function cacheLocalFileIfRequested(jobId, rawUpstreamUrl, healedUrl, fileN
           pushLiveProgress(jobId, { status: 'downloading', pct, downloadedBytes, totalBytes, speedBps });
         },
       });
-    } else if (rawUpstreamUrl) {
+    } else {
       size = await downloadParallelIdmRangeStream({
         url: rawUpstreamUrl,
         referer: healedUrl,
@@ -224,7 +298,11 @@ async function cacheLocalFileIfRequested(jobId, rawUpstreamUrl, healedUrl, fileN
         },
       });
     }
+
     const stat = fsSync.existsSync(outputPath) ? await fs.stat(outputPath) : { size };
+    if (!Number(stat.size) || stat.size <= 0) {
+      throw new AppError(502, 'EMPTY_DOWNLOAD', 'The upstream produced an empty (0-byte) file.');
+    }
     activeProcesses.delete(jobId);
     pushLiveProgress(jobId, {
       status: 'completed',
@@ -243,6 +321,21 @@ async function cacheLocalFileIfRequested(jobId, rawUpstreamUrl, healedUrl, fileN
     ).catch(() => {});
   } catch (err) {
     activeProcesses.delete(jobId);
+    await fs.unlink(outputPath).catch(() => {});
+    // A pause/cancel/delete that raced this transfer OWNS the status: the catch
+    // must never overwrite it with `failed`, and a deleted job must not get a
+    // progress overlay re-created.
+    const current = await sqlQuery('SELECT status FROM download_jobs WHERE id = ?', [jobId]).catch(
+      () => []
+    );
+    const currentStatus = current[0]?.status;
+    if (currentStatus === 'paused' || currentStatus === 'cancelled') {
+      return;
+    }
+    if (currentStatus === undefined) {
+      // Row is gone (delete won the race) — do not resurrect an overlay.
+      return;
+    }
     pushLiveProgress(jobId, { status: 'failed', speedBps: 0 });
     await sqlQuery(
       `UPDATE download_jobs SET status = 'failed', speed_bps = 0, error_message = ? WHERE id = ?`,
@@ -273,11 +366,11 @@ export async function createManagedDownloadJob({
   formatExt = 'mp4',
   totalBytes = 0,
 }) {
-  // Daily download limit is enforced before any extraction / IDM work.
-  await checkAndRecordDailyDownload({
-    userId: getAuthenticatedUserId(user),
-    requesterIp: requesterIp || '',
-  });
+  // Quota is CHECKED first (a hard stop) but RECORDED only after the resolve
+  // actually produced a real download target, so a failed analysis never
+  // burns a guest's or user's daily allowance.
+  const userId = getAuthenticatedUserId(user);
+  await assertDailyDownloadAvailable({ userId, requesterIp: requesterIp || '' });
 
   const resolved = await resolveInstantDirectStreamPayload({
     sourceUrl,
@@ -287,6 +380,9 @@ export async function createManagedDownloadJob({
     formatExt,
     totalBytes,
   });
+
+  // The resolve succeeded: this download is real, so consume one quota unit.
+  await checkAndRecordDailyDownload({ userId, requesterIp: requesterIp || '' });
 
   const absoluteDirectUrl = resolved.directDownloadPath.startsWith('http')
     ? resolved.directDownloadPath
@@ -305,8 +401,6 @@ export async function createManagedDownloadJob({
     downloadUrl: absoluteDirectUrl,
     referer: resolved.healedUrl,
   });
-
-  const userId = getAuthenticatedUserId(user);
 
   // ==========================================================================
   // STRICT GUEST ZERO-HISTORY MANDATE:
@@ -328,10 +422,11 @@ export async function createManagedDownloadJob({
       platformId,
       qualityLabel,
       formatExt: resolved.formatExt,
+      // Nothing has been transferred yet: dispatched at 0%, not "completed 100%".
       status: 'dispatched',
-      progressPct: 100,
-      progressPercent: 100,
-      downloadedBytes: resolved.totalBytes,
+      progressPct: 0,
+      progressPercent: 0,
+      downloadedBytes: 0,
       totalBytes: resolved.totalBytes,
       launchedDesktopIdm: idmResult.launchedDesktopIdm,
       idmBinaryPath: idmResult.idmBinaryPath,
@@ -347,8 +442,10 @@ export async function createManagedDownloadJob({
   // ==========================================================================
   const id = `dl-${uuidv4().slice(0, 10)}`;
   const now = new Date().toISOString();
-  const initialStatus = deliveryMode === 'server_cache' ? 'downloading' : 'completed';
-  const initialPct = deliveryMode === 'server_cache' ? 0 : 100;
+  // A download that has not been executed yet is `dispatched` at 0%, never
+  // `completed` at 100% (that was a capability lie when IDM/Chrome got the URL).
+  const initialStatus = deliveryMode === 'server_cache' ? 'downloading' : 'dispatched';
+  const initialPct = 0;
 
   await sqlQuery(
     `INSERT INTO download_jobs (
@@ -371,7 +468,7 @@ export async function createManagedDownloadJob({
       resolved.formatExt,
       initialStatus,
       initialPct,
-      deliveryMode === 'server_cache' ? 0 : resolved.totalBytes,
+      0,
       resolved.totalBytes,
       now,
     ]
@@ -552,7 +649,7 @@ export async function batchControlDownloadJobs(user = null, action = 'delete_all
       }
     }
     await sqlQuery(
-      "DELETE FROM download_jobs WHERE user_id = ? AND status IN ('completed', 'cancelled')",
+      "DELETE FROM download_jobs WHERE user_id = ? AND status IN ('completed', 'cancelled', 'dispatched')",
       [userId]
     );
   }

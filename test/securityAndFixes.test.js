@@ -72,12 +72,12 @@ describe('UltraDownloader V10.1 — Security & Bug-Fix Regression Suite', () => 
   async function loginAdmin(ip = '198.51.100.201') {
     const gate1 = await request(app)
       .post('/api/v1/admin/padlock/verify')
-      .set('X-Forwarded-For', ip)
+      .set('X-Real-IP', ip)
       .send({ pin: ENV.ADMIN_MASTER_PIN })
       .expect(200);
     const gate2 = await request(app)
       .post('/api/v1/admin/auth/login')
-      .set('X-Forwarded-For', ip)
+      .set('X-Real-IP', ip)
       .set('x-admin-padlock-ticket', gate1.body.data.padlockTicket)
       .send({
         identifier: ENV.ADMIN_MASTER_EMAIL,
@@ -399,7 +399,7 @@ describe('UltraDownloader V10.1 — Security & Bug-Fix Regression Suite', () => 
     const ticketForIpA = signPadlockTicket('198.51.100.210');
     const mismatch = await request(app)
       .post('/api/v1/admin/auth/login')
-      .set('X-Forwarded-For', '198.51.100.211')
+      .set('X-Real-IP', '198.51.100.211')
       .set('x-admin-padlock-ticket', ticketForIpA)
       .send({
         identifier: ENV.ADMIN_MASTER_EMAIL,
@@ -541,6 +541,7 @@ describe('UltraDownloader V10.1 — Security & Bug-Fix Regression Suite', () => 
       JWT_ADMIN_SECRET: 'a'.repeat(40),
       PADLOCK_TICKET_SECRET: 'c'.repeat(40),
       AES_256_VAULT_KEY: 'b'.repeat(40),
+      DOWNLOAD_TICKET_SECRET: 'd'.repeat(40),
       ADMIN_MASTER_PIN: '123456',
       ADMIN_MASTER_EMAIL: 'ops@example.com',
       ADMIN_MASTER_PASSWORD: 'StrongPassword123!',
@@ -553,7 +554,8 @@ describe('UltraDownloader V10.1 — Security & Bug-Fix Regression Suite', () => 
       JWT_USER_SECRET: '9f8e7d6c5b4a392817161514131211109f8e7d6c',
       JWT_ADMIN_SECRET: '1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d',
       PADLOCK_TICKET_SECRET: '2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e',
-      AES_256_VAULT_KEY: '3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f',
+      AES_256_VAULT_KEY: '3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80913c4',
+      DOWNLOAD_TICKET_SECRET: '4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819',
       ADMIN_MASTER_PIN: '849271',
       ADMIN_MASTER_EMAIL: 'ops@example.com',
       ADMIN_MASTER_PASSWORD: 'UltraStrong!Password#2026',

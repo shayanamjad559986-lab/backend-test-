@@ -1,5 +1,4 @@
 import { ENV } from './config/env.js';
-import { authenticator } from 'otplib';
 import { initDatabase, closeDatabase } from './db/database.js';
 import { initLiveCardBus, closeAllAdminSseClients } from './services/liveCardBus.js';
 import { getMediaBinariesStatus } from './services/extractorEngine.js';
@@ -36,23 +35,16 @@ async function bootstrapServer() {
       `UltraDownloader V10.1 Engine fully initialized and active on http://${ENV.HOST}:${ENV.PORT}`
     );
 
-    // Development only: the master admin identity was GENERATED for this run
-    // (no credentials are stored in the repo). Print it once, to this terminal
-    // only, so the developer can log in. Never sent through an API, never
-    // written to a file. Set ADMIN_* in backend/.env to pin stable values.
+    // The master admin identity is NEVER printed: no PIN, password or TOTP
+    // value may ever appear in a terminal, log file, or error report.
+    // Set ADMIN_MASTER_PIN / ADMIN_MASTER_EMAIL / ADMIN_MASTER_PASSWORD /
+    // ADMIN_TOTP_SECRET in backend/.env to pin a stable development identity.
     if (!ENV.IS_PROD && ENV.ADMIN_CREDENTIALS_SOURCE === 'generated') {
-      console.log('');
-      console.log('  ┌──────────────────────────────────────────────────────────────┐');
-      console.log('  │  DEVELOPMENT ADMIN ACCESS (generated for this run only)      │');
-      console.log('  └──────────────────────────────────────────────────────────────┘');
-      console.log(`     Email    : ${ENV.ADMIN_MASTER_EMAIL}`);
-      console.log(`     PIN      : ${ENV.ADMIN_MASTER_PIN}`);
-      console.log(`     Password : ${ENV.ADMIN_MASTER_PASSWORD}`);
-      console.log(`     TOTP now : ${authenticator.generate(ENV.ADMIN_TOTP_SECRET)}`);
-      console.log('     (TOTP secret is in this process only — set ADMIN_MASTER_PIN /');
-      console.log('      ADMIN_MASTER_EMAIL / ADMIN_MASTER_PASSWORD / ADMIN_TOTP_SECRET');
-      console.log('      in backend/.env to keep stable credentials across restarts.)');
-      console.log('');
+      logger.warn(
+        'Development master-admin credentials were generated randomly for this process only. ' +
+          'They are NOT printed and NOT written to disk — set ADMIN_MASTER_EMAIL, ADMIN_MASTER_PIN, ' +
+          'ADMIN_MASTER_PASSWORD and ADMIN_TOTP_SECRET in backend/.env if you need to log in as master admin.'
+      );
     }
   });
 

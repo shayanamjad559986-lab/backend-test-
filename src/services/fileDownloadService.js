@@ -9,21 +9,26 @@ import { selectOptimalUpstreamUserAgent } from './idmTurboDownloader.js';
 import {
   ALLOWED_DOWNLOAD_EXTENSIONS,
   MIME_BY_EXTENSION,
+  FILES_ROOT,
   getLibraryEntry,
+  mimeFromExtension,
 } from '../data/downloadLibrary.js';
 
 // ============================================================================
 // SIGNED, SHORT-LIVED DOWNLOAD TICKETS
 // - The user never receives a storage path or a storage credential.
 // - A ticket is an HMAC-SHA256 signed payload with an expiry timestamp.
-// - Tampering, expiry and unknown files all fail with explicit errors.
+// - The payload carries ONLY a fileId or an upstream URL; the real file is
+//   re-resolved from the registry under FILES_ROOT at serve time.
+// - MIME type is derived from an extension allow-list, never from the caller.
 // ============================================================================
 
-const TICKET_SECRET =
-  process.env.DOWNLOAD_TICKET_SECRET || `${ENV.JWT_USER_SECRET}::download-ticket::v10`;
-
-const TICKET_TTL_SECONDS = Number(process.env.DOWNLOAD_TICKET_TTL_SECONDS || 3600);
+const TICKET_SECRET = `${ENV.DOWNLOAD_TICKET_SECRET}::download-ticket::v10`;
+const TICKET_TTL_SECONDS = ENV.DOWNLOAD_TICKET_TTL_SECONDS;
 const MAX_TICKET_LENGTH = 4096;
+const TICKET_ISSUER = 'ultradownloader';
+
+export const REMOTE_DOWNLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 
 function base64UrlEncode(value) {
   return Buffer.from(value, 'utf8').toString('base64url');
@@ -61,6 +66,7 @@ export function sanitizeDownloadFileName(rawName, fallbackExt = 'bin') {
     // Never invent or rename an extension: fall back to the safe default.
     return fallback;
   }
+  if (!/^[\p{L}\p{N}_.-]+$/u.test(cleaned)) return fallback;
   return cleaned;
 }
 
@@ -69,20 +75,9 @@ function extensionOf(fileName) {
   return parts.length > 1 ? parts.pop().toLowerCase() : '';
 }
 
-function safeAttachmentMime(rawMime, fallbackExt = '') {
-  const normalized = String(rawMime || '').split(';')[0].trim().toLowerCase();
-  const dangerous = new Set([
-    'text/html',
-    'application/xhtml+xml',
-    'image/svg+xml',
-    'text/javascript',
-    'application/javascript',
-    'application/x-javascript',
-  ]);
-  if (normalized && !dangerous.has(normalized) && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(normalized)) {
-    return normalized;
-  }
-  return MIME_BY_EXTENSION[fallbackExt] || 'application/octet-stream';
+// MIME is derived ONLY from a trusted extension allow-list.
+function mimeForExtension(ext) {
+  return MIME_BY_EXTENSION[String(ext || '').toLowerCase()] || 'application/octet-stream';
 }
 
 function buildContentDisposition(fileName) {
@@ -100,7 +95,6 @@ export async function createDownloadTicket({
   fileId = '',
   url = '',
   fileName = '',
-  mimeType = '',
   sourceUrl = '',
   title = '',
   qualityLabel = '',
@@ -126,34 +120,35 @@ export async function createDownloadTicket({
       throw new AppError(404, 'FILE_NOT_REGISTERED', 'This file is not available for download.');
     }
     if (entry.requiresAuth && !user) {
-      throw new AppError(
-        401,
-        'AUTH_REQUIRED',
-        'Please sign in to download this protected file.'
-      );
+      throw new AppError(401, 'AUTH_REQUIRED', 'Please sign in to download this protected file.');
     }
     if (!entry.exists) {
       throw new AppError(404, 'FILE_NOT_FOUND', 'This file is no longer available.');
     }
 
+    // Only the id crosses the wire — never a storage path.
     target = {
       kind: 'local',
       fileId: entry.fileId,
       fileName: entry.fileName,
-      mimeType: safeAttachmentMime(entry.mimeType, extensionOf(entry.fileName)),
+      mimeType: mimeForExtension(extensionOf(entry.fileName)),
       sizeBytes: entry.sizeBytes,
     };
   } else {
     const parsed = await assertSafeOutboundUrl(requestedUrl, { performDnsCheck: true });
     const guessedExt = extensionOf(fileName) || extensionOf(parsed.pathname) || 'mp4';
-    const finalName = sanitizeDownloadFileName(fileName || `UltraDownloader_Download.${guessedExt}`, guessedExt);
+    const finalName = sanitizeDownloadFileName(
+      fileName || `UltraDownloader_Download.${guessedExt}`,
+      guessedExt
+    );
     const finalExt = extensionOf(finalName) || guessedExt;
 
     target = {
       kind: 'remote',
       upstreamUrl: parsed.toString(),
       fileName: finalName,
-      mimeType: safeAttachmentMime(mimeType, finalExt),
+      // Derived from the extension allow-list only (the caller cannot raise it).
+      mimeType: mimeForExtension(finalExt),
       sizeBytes: 0,
       sourceUrl: String(sourceUrl || '').trim(),
       title: String(title || '').slice(0, 200),
@@ -164,7 +159,7 @@ export async function createDownloadTicket({
   const issuedAt = Math.floor(Date.now() / 1000);
   const payload = {
     ...target,
-    iss: 'ultradownloader',
+    iss: TICKET_ISSUER,
     iat: issuedAt,
     exp: issuedAt + TICKET_TTL_SECONDS,
     jti: crypto.randomUUID(),
@@ -218,6 +213,10 @@ export function verifyDownloadTicket(rawTicket) {
     throw new AppError(403, 'INVALID_TICKET', 'This download link is not readable. Please click Download again.');
   }
 
+  if (payload?.iss !== TICKET_ISSUER || !['local', 'remote'].includes(payload?.kind)) {
+    throw new AppError(403, 'INVALID_TICKET', 'This download link is not supported. Please click Download again.');
+  }
+
   const nowSeconds = Math.floor(Date.now() / 1000);
   if (!payload?.exp || payload.exp <= nowSeconds) {
     throw new AppError(
@@ -235,20 +234,24 @@ function applyAttachmentHeaders(res, fileName, mimeType, extra = {}) {
   res.setHeader('Content-Type', mimeType || 'application/octet-stream');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'private, no-store');
-  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Accept-Ranges,Content-Length,Content-Disposition');
   Object.entries(extra).forEach(([key, value]) => {
     if (value !== undefined && value !== null) res.setHeader(key, value);
   });
 }
 
-function parseRangeHeader(rangeHeader, totalSize) {
+/**
+ * Shared RFC 9110 Range parser (used by the local file server, the remote
+ * proxy and the TeraBox engine). `bytes=-500` on a 1000-byte file is the LAST
+ * 500 bytes: { start: 500, end: 999 }.
+ */
+export function parseRangeHeader(rangeHeader, totalSize) {
   if (!rangeHeader) return { state: 'none' };
   const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
   if (!match) return { state: 'invalid' };
   const [, rawStart, rawEnd] = match;
   if (!rawStart && !rawEnd) return { state: 'invalid' };
-  if (totalSize <= 0) return { state: 'unsatisfiable' };
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return { state: 'unsatisfiable' };
 
   let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
   let end = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
@@ -266,11 +269,22 @@ function parseRangeHeader(rangeHeader, totalSize) {
   return { state: 'ok', start, end: Math.min(end, totalSize - 1) };
 }
 
+function assertInsideFilesRoot(pathValue) {
+  const root = FILES_ROOT.endsWith('/') ? FILES_ROOT : `${FILES_ROOT}/`;
+  if (!String(pathValue).startsWith(root)) {
+    throw new AppError(404, 'FILE_NOT_FOUND', 'This file is no longer available on the server.');
+  }
+  return pathValue;
+}
+
 async function streamLocalFile(req, res, payload) {
+  // Re-resolve the file from the registry (never from the ticket) and verify
+  // again that the resolved path stays inside FILES_ROOT.
   const entry = getLibraryEntry(payload.fileId);
   if (!entry || !entry.absolutePath) {
     throw new AppError(404, 'FILE_NOT_FOUND', 'This file is no longer available on the server.');
   }
+  assertInsideFilesRoot(entry.absolutePath);
 
   let stat;
   try {
@@ -293,7 +307,7 @@ async function streamLocalFile(req, res, payload) {
     return res.end();
   }
 
-  const mimeType = safeAttachmentMime(payload.mimeType || entry.mimeType, extensionOf(entry.fileName));
+  const mimeType = mimeForExtension(extensionOf(entry.fileName));
 
   if (parsedRange.state === 'ok') {
     const chunkSize = parsedRange.end - parsedRange.start + 1;
@@ -319,6 +333,7 @@ async function streamLocalFile(req, res, payload) {
 }
 
 async function streamRemoteFile(req, res, payload) {
+  const fileName = sanitizeDownloadFileName(payload.fileName, extensionOf(payload.fileName) || 'mp4');
   const upstreamHeaders = {
     'User-Agent': selectOptimalUpstreamUserAgent(payload.upstreamUrl),
     Accept: '*/*',
@@ -338,7 +353,6 @@ async function streamRemoteFile(req, res, payload) {
     upstream = await fetchSafeOutbound(payload.upstreamUrl, {
       method: 'GET',
       headers: upstreamHeaders,
-      redirect: 'follow',
       signal: controller.signal,
     });
   } catch (err) {
@@ -361,12 +375,17 @@ async function streamRemoteFile(req, res, payload) {
     );
   }
 
-  const upstreamMime = upstream.headers.get('content-type') || payload.mimeType;
+  const declaredLength = Number(upstream.headers.get('content-length') || 0);
+  if (declaredLength > REMOTE_DOWNLOAD_MAX_BYTES) {
+    controller.abort();
+    throw new AppError(413, 'STREAM_TOO_LARGE', 'The upstream file exceeds the 2 GiB download limit.');
+  }
+
   const contentLength = upstream.headers.get('content-length');
   const contentRange = upstream.headers.get('content-range');
-  const safeMime = safeAttachmentMime(payload.mimeType || upstreamMime, extensionOf(payload.fileName));
+  const safeMime = mimeForExtension(extensionOf(fileName));
 
-  applyAttachmentHeaders(res, payload.fileName, safeMime, {
+  applyAttachmentHeaders(res, fileName, safeMime, {
     'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
     'Content-Length': contentLength || undefined,
     'Content-Range': contentRange || undefined,
@@ -379,7 +398,19 @@ async function streamRemoteFile(req, res, payload) {
     return res.end();
   }
 
-  await pipeline(Readable.fromWeb(upstream.body), res).catch(() => {});
+  let streamed = 0;
+  const limiter = new TransformStream({
+    transform(chunk, controllerOut) {
+      streamed += chunk.byteLength;
+      if (streamed > REMOTE_DOWNLOAD_MAX_BYTES) {
+        controllerOut.error(new Error('REMOTE_DOWNLOAD_TOO_LARGE'));
+        return;
+      }
+      controllerOut.enqueue(chunk);
+    },
+  });
+
+  await pipeline(Readable.fromWeb(upstream.body.pipeThrough(limiter)), res).catch(() => {});
 }
 
 /**
@@ -398,4 +429,4 @@ export async function serveTicketDownload(req, res, rawTicket) {
   throw new AppError(400, 'INVALID_TICKET', 'This download link is not supported.');
 }
 
-export { buildContentDisposition };
+export { buildContentDisposition, mimeForExtension };

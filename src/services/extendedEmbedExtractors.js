@@ -8,6 +8,7 @@
 // deep HTML sniffer can still attempt resolution afterwards.
 // ============================================================================
 import { AppError } from '../utils/errors.js';
+import { buildSignedStreamPath } from './streamTickets.js';
 import { fetchSafeOutbound, isHostnameMatch } from '../security/antiSsrfGuard.js';
 
 const UA =
@@ -93,7 +94,6 @@ function buildResult({
     const ext = isHls ? 'ts' : source.ext || 'mp4';
     const qualityTitle = source.label || (index === 0 ? 'HD' : `Source ${index + 1}`);
     const encodedName = encodeURIComponent(`${safeName.replace(/\s+/g, '_')}_${qualityTitle}.${ext}`);
-    const refParam = canonicalUrl ? `&referer=${encodeURIComponent(canonicalUrl)}` : '';
     const hasAudio = source.hasAudio !== undefined ? Boolean(source.hasAudio) : true;
     return {
       formatId: `ext-${index}`,
@@ -111,9 +111,13 @@ function buildResult({
       requiresMux: !hasAudio,
       sizeBytes: Number(source.sizeBytes || 0),
       directCdnUrl: source.url,
-      streamUrl: isHls
-        ? `/api/v1/stream/hls-download/${encodedName}?url=${encodeURIComponent(source.url)}${refParam}`
-        : `/api/v1/stream/direct-download/${encodedName}?url=${encodeURIComponent(source.url)}${refParam}`,
+      streamUrl: buildSignedStreamPath(
+        isHls
+          ? `/api/v1/stream/hls-download/${encodedName}`
+          : `/api/v1/stream/direct-download/${encodedName}`,
+        source.url,
+        canonicalUrl ? { referer: canonicalUrl } : {}
+      ),
     };
   });
 
@@ -128,7 +132,6 @@ function buildResult({
       const ext = audio.ext || 'm4a';
       const label = audio.label || `Audio ${index + 1}`;
       const encodedName = encodeURIComponent(`${safeName.replace(/\s+/g, '_')}_${label}.${ext}`);
-      const refParam = canonicalUrl ? `&referer=${encodeURIComponent(canonicalUrl)}` : '';
       return {
         formatId: `ext-audio-${index}`,
         formatSelector: 'direct_idm_stream',
@@ -141,14 +144,21 @@ function buildResult({
         requiresMux: false,
         sizeBytes: Number(audio.sizeBytes || 0),
         directCdnUrl: audio.url,
-        streamUrl: `/api/v1/stream/direct-download/${encodedName}?url=${encodeURIComponent(audio.url)}${refParam}`,
+        streamUrl: buildSignedStreamPath(
+          `/api/v1/stream/direct-download/${encodedName}`,
+          audio.url,
+          canonicalUrl ? { referer: canonicalUrl } : {}
+        ),
       };
     });
 
   const first = primaryList[0];
   const isFirstHls = /\.m3u8(\?|#|$)/i.test(first.directCdnUrl);
-  const previewRefParam = canonicalUrl ? `&referer=${encodeURIComponent(canonicalUrl)}` : '';
-  const previewStreamUrl = `/api/v1/stream/proxy?url=${encodeURIComponent(first.directCdnUrl)}${previewRefParam}`;
+  const previewStreamUrl = buildSignedStreamPath(
+    '/api/v1/stream/proxy',
+    first.directCdnUrl,
+    canonicalUrl ? { referer: canonicalUrl } : {}
+  );
 
   return {
     platform,
@@ -344,11 +354,13 @@ async function extractVk(parsed, platform, cookieHeader) {
     return null;
   }
 
-  // Support both pathname (/video-123_456, /clip-123_456) and query (?oid=-123&id=456, ?z=video-123_456)
-  const combined = `${parsed.pathname}${parsed.search}`;
-  const pathMatch = /(?:video|clip)(-?\d+)_(\d+)/i.exec(combined);
-  const oid = parsed.searchParams.get('oid') || pathMatch?.[1] || '';
-  const videoId = parsed.searchParams.get('id') || pathMatch?.[2] || '';
+  // VK puts the ids in the PATH (/video-123_456, /clip-123_456, /video_ext.php?oid=&id=
+  // still carries them in the query). The pathname is authoritative; the query
+  // string is only a fallback (it also carries unrelated parameters).
+  const pathMatch = /(?:^|\/)(?:video|clip)(-?\d+)_(\d+)/i.exec(parsed.pathname);
+  const searchMatch = /(?:^|&)(?:z=)?(?:video|clip)(-?\d+)_(\d+)/i.exec(parsed.search);
+  const oid = pathMatch?.[1] || parsed.searchParams.get('oid') || searchMatch?.[1] || '';
+  const videoId = pathMatch?.[2] || parsed.searchParams.get('id') || searchMatch?.[2] || '';
   if (!oid || !videoId) return null;
 
   const html = await fetchHtml(
@@ -447,39 +459,110 @@ async function extractBilibili(parsed, platform, cookieHeader) {
 }
 
 // --------------------------------------------------------- Odysee / LBRY
+// Real Odysee URLs carry the claim in the PATH, not a query parameter:
+//   https://odysee.com/@channel:hash/video-claim:hash
+//   https://odysee.com/$/embed/@channel:hash/video-claim:hash
+//   https://odysee.com/video-claim:hash
+// lbry://@channel#hash/video-claim#hash URIs are accepted as well.
+export function parseOdyseeClaim(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+
+  if (/^lbry:\/\//i.test(raw)) {
+    return raw.replace(/^lbry:\/\//i, '').replace(/^\/+/, '');
+  }
+
+  let path = '';
+  try {
+    const parsed = new URL(raw);
+    // Odysee uses `#` as its claim-id separator, which the URL parser treats as
+    // the start of the FRAGMENT: `odysee.com/@Chan#abc/video#def` has
+    // pathname `@Chan` and hash `abc/video#def`. Re-join them, or every real
+    // Odysee URL would lose its claim.
+    const fragment = String(parsed.hash || '').replace(/^#/, '');
+    path = `${parsed.pathname || ''}${fragment ? `#${fragment}` : ''}`;
+  } catch {
+    return '';
+  }
+
+  // Strip the /$/embed/ or /$/download/ prefixes and any trailing slash.
+  path = path
+    .replace(/^\/\$\/(?:embed|download|view|report)\//i, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!path) return '';
+  // Real Odysee URLs use `#<claimId>` separators
+  // (odysee.com/@Channel#abc123/my-video#def456); LBRY URIs may use `:`.
+  // Accept either form, and require at least one claim id.
+  if (!/[a-zA-Z0-9]:[a-fA-F0-9]{6,}/.test(path) && !/#[a-fA-F0-9]{6,}/.test(path)) {
+    return '';
+  }
+
+  return path.replace(/:/g, '#').replace(/#{2,}/g, '#');
+}
+
 async function extractOdysee(parsed, platform) {
   if (!isHostnameMatch(parsed.hostname, 'odysee.com')) return null;
 
-  const queryClaim = parsed.searchParams.get('claim') || parsed.searchParams.get('v') || '';
-  const pathClaim = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/:/g, '#');
-  const lbryTarget = queryClaim || pathClaim;
-  if (!lbryTarget) return null;
+  const queryClaim =
+    parseOdyseeClaim(parsed.searchParams.get('claim') || parsed.searchParams.get('v') || '') ||
+    parsed.searchParams.get('claim') ||
+    parsed.searchParams.get('v') ||
+    '';
+  // The path is authoritative for real Odysee URLs; a `?claim=`/`?v=` value is
+  // the fallback for share links that wrap the claim in a query parameter.
+  const pathClaim = parseOdyseeClaim(parsed.toString());
+  const claim = pathClaim || queryClaim;
+  if (!claim) return null;
 
-  const lbryUri = lbryTarget.startsWith('lbry://') ? lbryTarget : `lbry://${lbryTarget}`;
+  // Prefer the Odysee resolver (it knows channel claims the public API lacks).
+  const resolveRes = await fetchSafeOutbound(
+    `https://odysee.com/$/api/resolve?uri=${encodeURIComponent(claim)}`,
+    { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(12000) }
+  ).catch(() => null);
+  const resolved = resolveRes?.ok ? await resolveRes.json().catch(() => null) : null;
+  const resolvedClaimId = resolved?.[0]?.claim_id || '';
+
   const body = {
     jsonrpc: '2.0',
     method: 'get',
-    params: { uri: lbryUri, save_file: false },
+    params: { uri: resolvedClaimId ? `lbry://${resolvedClaimId}` : claim, save_file: false },
   };
 
-  const res = await fetchSafeOutbound('https://api.na-backend.odysee.com/api/v1/proxy?m=get', {
+  const res = await fetchSafeOutbound('https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search', {
     method: 'POST',
     headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'claim_search',
+      params: resolvedClaimId
+        ? { claim_ids: [resolvedClaimId], page_size: 1 }
+        : { claim_name: String(claim).split('#')[0].split('/').pop(), page_size: 1 },
+    }),
     signal: AbortSignal.timeout(12000),
   }).catch(() => null);
-  if (!res?.ok) return null;
+  const searchJson = res?.ok ? await res.json().catch(() => null) : null;
+  const item = searchJson?.result?.items?.[0];
 
-  const json = await res.json().catch(() => null);
-  const result = json?.result;
-  if (!result?.streaming_url) return null;
+  // Fall back to the classic `get` proxy when claim_search has nothing.
+  const getRes = item
+    ? null
+    : await fetchSafeOutbound('https://api.na-backend.odysee.com/api/v1/proxy?m=get', {
+        method: 'POST',
+        headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(12000),
+      }).catch(() => null);
+  const getJson = getRes?.ok ? await getRes.json().catch(() => null) : null;
+
+  const streamingUrl = item?.value?.source_url || getJson?.result?.streaming_url;
+  if (!streamingUrl) return null;
 
   return buildResult({
     platform,
     canonicalUrl: parsed.toString(),
-    title: result.title || 'Odysee Video',
-    thumbnailUrl: result.thumbnail?.url || '',
-    sources: [{ url: result.streaming_url, label: 'HD MP4' }],
+    title: item?.value?.title || getJson?.result?.title || 'Odysee Video',
+    thumbnailUrl: item?.value?.thumbnail?.url || getJson?.result?.thumbnail?.url || '',
+    sources: [{ url: streamingUrl, label: 'Original Stream' }],
     extractorTier: 'odysee_lbry_api',
   });
 }

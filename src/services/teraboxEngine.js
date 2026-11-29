@@ -6,6 +6,8 @@ import {
   isHostnameMatch,
 } from '../security/antiSsrfGuard.js';
 import { recordRxBytes, runtimeEnginePreferences } from './trafficEngine.js';
+import { parseRangeHeader } from './fileDownloadService.js';
+import { buildSignedStreamPath } from './streamTickets.js';
 
 // ============================================================================
 // 100% FREE NATIVE MULTI-MIRROR TERABOX + ITERAPLAY + TERAVIRALHUB ENGINE
@@ -79,7 +81,12 @@ export function isTeraboxEcosystemUrl(rawUrl) {
   } catch {
     return false;
   }
-  return NORMALIZED_TERABOX_ROOT_DOMAINS.some((domain) => isHostnameMatch(host, domain));
+  // FQDN form (`terabox.app.`) is the same host.
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host) return false;
+  // Exact host or a real sub-domain only: `myterabox.com`, `terabox.com.evil.com`
+  // and `example.com/?q=terabox.com` must all fail.
+  return NORMALIZED_TERABOX_ROOT_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 function extractSurlCodeFromString(str) {
@@ -315,6 +322,78 @@ export async function fetchTeraboxShareSession(rawUrl, extraCookiesTxt = '') {
   );
 }
 
+/**
+ * Parses ONE TeraBox streaming playlist chunk list.
+ *
+ * Real TeraBox chunk lines follow `.../<file>_<idx>_ts?...&ts_size=<bytes>&...`
+ * and are preceded by an `#EXTINF:<seconds>,` line. Two rules matter:
+ *  - only `_<idx>_ts` lines with a `ts_size=` are real chunks; every other
+ *    non-comment line used to be invented as a 0-byte "phantom" chunk (which
+ *    also collided with the real index key);
+ *  - the real `#EXTINF` duration belongs to the chunk that follows it.
+ */
+export function parseTeraboxChunkPlaylist(m3u8Text) {
+  const chunks = [];
+  const lines = String(m3u8Text || '').split(/\r?\n/);
+  let pendingDuration = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF:')) {
+      const seconds = Number.parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
+      pendingDuration = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    const idxMatch = /_(\d+)_ts(?:[?/]|$)/.exec(line);
+    const sizeMatch = /[?&]ts_size=(\d+)/.exec(line);
+    if (!idxMatch || !sizeMatch) continue;
+
+    const index = Number(idxMatch[1]);
+    const sizeBytes = Number(sizeMatch[1]);
+    if (!Number.isInteger(index) || index < 1) continue;
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) continue;
+
+    const fullUrl = line
+      .replace(/len=\d+/, `len=${sizeBytes}`)
+      .replace(/range=\d+-\d+/, `range=0-${sizeBytes - 1}`);
+
+    chunks.push({ index, sizeBytes, durationSeconds: pendingDuration, fullUrl });
+    pendingDuration = 0;
+  }
+  return chunks;
+}
+
+/** Verifies the chunk list is contiguous 1..n and returns it in order. */
+export function assertContiguousTeraboxChunks(chunks) {
+  const byIndex = new Map();
+  for (const ch of chunks || []) {
+    if (!byIndex.has(ch.index)) {
+      byIndex.set(ch.index, { ...ch, sizeBytes: Number(ch.sizeBytes) || 0 });
+    }
+  }
+  if (byIndex.size === 0) return { chunks: [], totalBytes: 0, complete: false };
+
+  const sorted = Array.from(byIndex.values()).sort((a, b) => a.index - b.index);
+  let contiguous = sorted[0].index === 1;
+  for (let i = 1; i < sorted.length && contiguous; i += 1) {
+    if (sorted[i].index !== sorted[i - 1].index + 1) contiguous = false;
+  }
+
+  // A gap in the sequence (1, 2, 5, 9) means the real stream is missing
+  // chunks, so the concatenation would be corrupt: only a strictly
+  // contiguous 1..n list may be used to build a full download.
+  const complete = contiguous;
+
+  return {
+    chunks: sorted,
+    totalBytes: sorted.reduce((acc, c) => acc + c.sizeBytes, 0),
+    complete,
+  };
+}
+
 // Discover ALL contiguous _<index>_ts super-chunks across the entire video (100% full duration!)
 export async function discoverFullTeraboxSuperChunks(session, fsId, preferredQuality = 'M3U8_AUTO_480') {
   const { host, uk, shareid, sign, timestamp, jsToken, cookieHeader } = session;
@@ -350,28 +429,13 @@ export async function discoverFullTeraboxSuperChunks(session, fsId, preferredQua
     }
 
     activeQuality = qType;
-    const parseLines = (m3u8Text) => {
-      for (const rawLine of m3u8Text.split('\n')) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const idxMatch = /_(\d+)_ts\//.exec(line);
-        const sizeMatch = /ts_size=(\d+)/.exec(line);
-        if (idxMatch && sizeMatch) {
-          const idx = Number(idxMatch[1]);
-          const tsSize = Number(sizeMatch[1]);
-          const fullUrl = line
-            .replace(/len=\d+/, `len=${tsSize}`)
-            .replace(/range=\d+-\d+/, `range=0-${tsSize - 1}`);
-          if (!superChunks.has(idx)) {
-            superChunks.set(idx, { index: idx, sizeBytes: tsSize, fullUrl });
-          }
-        } else if (!superChunks.has(superChunks.size + 1)) {
-          superChunks.set(superChunks.size + 1, { index: superChunks.size + 1, sizeBytes: 0, fullUrl: line });
-        }
+    const mergeChunks = (m3u8Text) => {
+      for (const ch of parseTeraboxChunkPlaylist(m3u8Text)) {
+        if (!superChunks.has(ch.index)) superChunks.set(ch.index, ch);
       }
     };
 
-    parseLines(firstText);
+    mergeChunks(firstText);
 
     // Dynamically probe super-chunks in waves of 8 parallel offsets (every 30s)
     // so long videos (> 4.5 minutes, up to 4 hours) are never truncated at 270s!
@@ -400,7 +464,7 @@ export async function discoverFullTeraboxSuperChunks(session, fsId, preferredQua
           })
             .then((r) => r.text())
             .then((txt) => {
-              if (txt.includes('#EXTM3U')) parseLines(txt);
+              if (txt.includes('#EXTM3U')) mergeChunks(txt);
             })
             .catch(() => {})
         )
@@ -420,30 +484,64 @@ export async function discoverFullTeraboxSuperChunks(session, fsId, preferredQua
     );
   }
 
-  const ordered = Array.from(superChunks.values()).sort((a, b) => a.index - b.index);
-  const totalStreamBytes = ordered.reduce((acc, c) => acc + (c.sizeBytes || 0), 0);
+  const inspected = assertContiguousTeraboxChunks(Array.from(superChunks.values()));
+  if (!inspected.complete) {
+    throw new AppError(
+      422,
+      'TERABOX_STREAM_UNAVAILABLE',
+      'TeraBox returned an incomplete or non-contiguous chunk list for this file, so a full, uncorrupted download cannot be built.'
+    );
+  }
 
   return {
     activeQuality,
-    chunks: ordered,
-    totalStreamBytes,
+    chunks: inspected.chunks,
+    totalStreamBytes: inspected.totalBytes,
   };
+}
+
+
+/** Picks the exact requested file, skipping directories, or the first file. */
+export function pickTeraboxFile(files, fsIdHint = '') {
+  const list = (Array.isArray(files) ? files : []).filter(
+    (f) => f && String(f.isdir) !== '1' && f.fs_id
+  );
+  if (list.length === 0) {
+    throw new AppError(
+      422,
+      'TERABOX_STREAM_UNAVAILABLE',
+      'This TeraBox share contains no downloadable file (empty share or folders only).'
+    );
+  }
+  if (fsIdHint) {
+    const exact = list.find((f) => String(f.fs_id) === String(fsIdHint));
+    if (exact) return exact;
+  }
+  return list[0];
 }
 
 // Build a Full-Length Playable M3U8 Manifest for Online Browser Playback (0 Disk Bytes!)
 export async function buildTeraboxLiveM3u8Manifest(rawUrl, fsIdParam = '', extraCookiesTxt = '') {
   const session = await fetchTeraboxShareSession(rawUrl, extraCookiesTxt);
-  const selectedFile =
-    session.files.find((f) => String(f.fs_id) === String(fsIdParam)) || session.files[0];
+  const selectedFile = pickTeraboxFile(session.files, fsIdParam);
   const { chunks } = await discoverFullTeraboxSuperChunks(session, selectedFile.fs_id);
 
-  // Slice each super-chunk into clean ~2MB byte-range HLS segments or full signed segments proxied cleanly!
-  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:120', '#EXT-X-PLAYLIST-TYPE:VOD'];
-  for (const ch of chunks) {
+  // Real per-chunk #EXTINF durations (never a hard-coded 60 s) and a real
+  // TARGETDURATION derived from them.
+  const durations = chunks.map((ch) => (Number(ch.durationSeconds) > 0 ? Number(ch.durationSeconds) : 0));
+  const known = durations.filter((d) => d > 0);
+  const targetDuration = known.length ? Math.ceil(Math.max(...known) + 1) : 10;
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    `#EXT-X-TARGETDURATION:${targetDuration}`,
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+  ];
+  chunks.forEach((ch, i) => {
     lines.push('#EXT-X-DISCONTINUITY');
-    lines.push('#EXTINF:60.0,');
-    lines.push(`/api/v1/stream/proxy?url=${encodeURIComponent(ch.fullUrl)}`);
-  }
+    lines.push(`#EXTINF:${(durations[i] || 0).toFixed(3)},`);
+    lines.push(buildSignedStreamPath('/api/v1/stream/proxy', ch.fullUrl));
+  });
   lines.push('#EXT-X-ENDLIST');
   return lines.join('\n');
 }
@@ -457,8 +555,7 @@ export async function analyzeTeraboxShareLink({ rawUrl, platform, ephemeralCooki
     return { redirectToDirectUrl: session.directMediaUrl };
   }
 
-  const chosenFile =
-    session.files.find((f) => String(f.fs_id) === String(session.fsIdHint)) || session.files[0];
+  const chosenFile = pickTeraboxFile(session.files, session.fsIdHint);
   const fileName = chosenFile.server_filename || 'TeraBox_Video.mp4';
   const rawFileBytes = Number(chosenFile.size || 0);
   const thumb =
@@ -491,7 +588,9 @@ export async function analyzeTeraboxShareLink({ rawUrl, platform, ephemeralCooki
     `${cleanBaseName}_360p.ts`
   )}`;
 
-  const folderItems = session.files.map((f) => ({
+  const folderItems = session.files
+    .filter((f) => String(f.isdir) !== '1')
+    .map((f) => ({
     fsId: String(f.fs_id),
     title: f.server_filename,
     sizeBytes: Number(f.size || 0),
@@ -516,7 +615,7 @@ export async function analyzeTeraboxShareLink({ rawUrl, platform, ephemeralCooki
       durationText: 'Full Cloud Video',
       viewCount: null,
       viewCountText: `Original Cloud Size ${(rawFileBytes / 1048576).toFixed(1)} MB`,
-      thumbnailUrl: thumb ? `/api/v1/stream/proxy?url=${encodeURIComponent(thumb)}` : '',
+      thumbnailUrl: thumb ? buildSignedStreamPath('/api/v1/stream/proxy', thumb) : '',
       maxResolutionLabel: streamProbe.activeQuality.includes('1080')
         ? '1080p HD'
         : streamProbe.activeQuality.includes('720')
@@ -567,25 +666,9 @@ export async function analyzeTeraboxShareLink({ rawUrl, platform, ephemeralCooki
         },
       ],
       videoOnly: [],
-      audioOnly: [
-        {
-          formatId: `tb-mp3-${chosenFile.fs_id}`,
-          formatSelector: 'terabox_16x_turbo:M3U8_AUTO_360',
-          audioConvertMp3: false,
-          label: 'Fast Stream — Lightweight Media Track',
-          qualityKey: 'audio_mp3_320',
-          qualityTitle: 'Fast Track',
-          qualitySub: 'Direct IDM / Chrome',
-          height: null,
-          fps: null,
-          formatExt: 'ts',
-          hasAudio: true,
-          hasVideo: true,
-          sizeBytes: Math.round((streamProbe.totalStreamBytes || 4_000_000) * 0.45),
-          badge: 'Direct Stream',
-          streamUrl: directSdUrl,
-        },
-      ],
+      // TeraBox serves muxed MPEG-TS only: there is no separate audio rendition,
+      // so an "audio only" entry here would just be a re-labelled video track.
+      audioOnly: [],
       subtitles: [],
     },
     folderItems,
@@ -603,9 +686,7 @@ async function getTeraboxDirectByteMap(sourceUrl, fsIdHint, quality) {
   }
 
   const session = await fetchTeraboxShareSession(sourceUrl);
-  const chosenFile =
-    session.files.find((f) => String(f.fs_id) === String(fsIdHint || session.fsIdHint)) ||
-    session.files[0];
+  const chosenFile = pickTeraboxFile(session.files, fsIdHint || session.fsIdHint);
   const { chunks } = await discoverFullTeraboxSuperChunks(
     session,
     chosenFile.fs_id,
@@ -665,34 +746,18 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
     'Content-Disposition',
     `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(requestedName)}`
   );
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // No wildcard CORS here on purpose: this response can carry bytes fetched
+  // with admin vault cookies, and `*` would let any website read them.
 
   const totalSize = plan.totalBytes;
-  let reqStart = 0;
-  let reqEnd = Math.max(0, totalSize - 1);
-
-  if (req.headers.range && totalSize > 0) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range).trim());
-    if (!m || (!m[1] && !m[2])) {
-      res.setHeader('Content-Range', `bytes */${totalSize}`);
-      return res.status(416).end();
-    }
-    if (!m[1] && m[2]) {
-      const suffix = parseInt(m[2], 10);
-      if (!Number.isFinite(suffix) || suffix <= 0) {
-        res.setHeader('Content-Range', `bytes */${totalSize}`);
-        return res.status(416).end();
-      }
-      reqStart = Math.max(0, totalSize - suffix);
-      reqEnd = totalSize - 1;
-    } else {
-      reqStart = parseInt(m[1], 10);
-      reqEnd = m[2] ? Math.min(totalSize - 1, parseInt(m[2], 10)) : totalSize - 1;
-    }
-    if (Number.isNaN(reqStart) || Number.isNaN(reqEnd) || reqStart >= totalSize || reqStart > reqEnd) {
-      res.setHeader('Content-Range', `bytes */${totalSize}`);
-      return res.status(416).end();
-    }
+  const parsedRange = parseRangeHeader(req.headers.range, totalSize);
+  if (parsedRange.state === 'invalid' || parsedRange.state === 'unsatisfiable') {
+    res.setHeader('Content-Range', `bytes */${totalSize}`);
+    return res.status(416).end();
+  }
+  const reqStart = parsedRange.state === 'ok' ? parsedRange.start : 0;
+  const reqEnd = parsedRange.state === 'ok' ? parsedRange.end : Math.max(0, totalSize - 1);
+  if (parsedRange.state === 'ok') {
     res.status(206);
     res.setHeader('Content-Range', `bytes ${reqStart}-${reqEnd}/${totalSize}`);
     res.setHeader('Content-Length', reqEnd - reqStart + 1);
@@ -710,8 +775,14 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
     if (!res.writableEnded) ac.abort();
   });
 
+  // Track whether every requested byte was really delivered: a truncated 206
+  // must abort the response instead of ending it as if it were complete.
+  let streamError = null;
+  let bytesWritten = 0;
+  const expectedBytes = parsedRange.state === 'ok' ? reqEnd - reqStart + 1 : null;
+
   for (const seg of plan.segments) {
-    if (ac.signal.aborted || res.writableEnded) break;
+    if (ac.signal.aborted || res.writableEnded || streamError) break;
     if (seg.end < reqStart || seg.start > reqEnd) continue;
 
     const localStart = Math.max(0, reqStart - seg.start);
@@ -721,22 +792,43 @@ export async function streamLiveTeraboxDirectDownload(req, res) {
       .replace(/len=\d+/, `len=${sliceLen}`)
       .replace(/range=\d+-\d+/, `range=${localStart}-${localEnd}`);
 
-    const upstream = await fetchSafeOutbound(sliceUrl, {
-      headers: { 'User-Agent': UA, Referer: seg.referer },
-      signal: ac.signal,
-    });
-    if (!upstream.ok || !upstream.body) {
+    let upstream;
+    try {
+      upstream = await fetchSafeOutbound(sliceUrl, {
+        headers: { 'User-Agent': UA, Referer: seg.referer },
+        signal: ac.signal,
+      });
+    } catch (err) {
+      streamError = err;
       break;
     }
-    for await (const chunk of upstream.body) {
-      if (ac.signal.aborted || res.writableEnded) break;
-      recordRxBytes(chunk.length);
-      if (!res.write(Buffer.from(chunk))) {
-        await new Promise((resolve) => res.once('drain', resolve));
+    if (!upstream.ok || !upstream.body) {
+      streamError = new Error(`Upstream chunk HTTP ${upstream.status}`);
+      break;
+    }
+    try {
+      for await (const chunk of upstream.body) {
+        if (ac.signal.aborted || res.writableEnded) break;
+        recordRxBytes(chunk.length);
+        bytesWritten += chunk.length;
+        if (!res.write(Buffer.from(chunk))) {
+          await new Promise((resolve) => res.once('drain', resolve));
+        }
       }
+    } catch (err) {
+      streamError = err;
+      break;
     }
   }
 
+  if (ac.signal.aborted) return;
+  const short = expectedBytes !== null && bytesWritten < expectedBytes;
+  if (streamError || short) {
+    // Never end a partial 206 cleanly: destroy the socket so Chrome/IDM sees a
+    // failed transfer instead of silently saving a truncated file.
+    res.destroy(streamError || new Error('TeraBox upstream closed before the range was complete'));
+    return;
+  }
   if (!res.writableEnded) res.end();
 }
 
@@ -750,8 +842,7 @@ export async function downloadTeraboxFullVideoTurbo({
   onProgress,
 }) {
   const session = await fetchTeraboxShareSession(sourceUrl, extraCookiesTxt);
-  const chosenFile =
-    session.files.find((f) => String(f.fs_id) === String(session.fsIdHint)) || session.files[0];
+  const chosenFile = pickTeraboxFile(session.files, session.fsIdHint);
   const { chunks, totalStreamBytes } = await discoverFullTeraboxSuperChunks(
     session,
     chosenFile.fs_id,

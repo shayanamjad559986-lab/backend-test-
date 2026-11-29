@@ -18,7 +18,10 @@ export async function initLiveCardBus() {
 function pruneExpiredCards() {
   const cutoff = Date.now() - CARD_TTL_MS;
   for (const [cardId, card] of volatileCardsMap.entries()) {
-    if (new Date(card.createdAt).getTime() < cutoff) {
+    const createdMs = new Date(card.createdAt).getTime();
+    // A card with an unparsable createdAt can never expire, so it must be
+    // treated as expired instead of living forever in RAM.
+    if (!Number.isFinite(createdMs) || createdMs < cutoff) {
       volatileCardsMap.delete(cardId);
     }
   }
@@ -48,14 +51,48 @@ function broadcastLiveCardEvent(eventName, payload) {
   }
 }
 
-// Normalized identity of a card so the SAME url never produces two entries
-// (paste-capture + analysis both report the same link).
-function normalizeCardUrlKey(rawUrl) {
-  return String(rawUrl || '')
-    .trim()
-    .toLowerCase()
-    .replace(/#.*$/, '')
-    .replace(/\/+$/, '');
+// Normalized identity of a card so the SAME video never produces two entries
+// (paste-capture + analysis both report the same link, and `youtu.be/X` is the
+// same video as `youtube.com/watch?v=X`). This key is for IDENTITY ONLY — it is
+// never shown to a user or used as a download URL.
+export function normalizeCardUrlKey(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    // Not an absolute URL: fall back to a plain textual key.
+    return raw.toLowerCase().replace(/#.*$/, '').replace(/\/+$/, '');
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+
+  // Short-link aliases that resolve to the same canonical video id.
+  const shortAlias = {
+    'youtu.be': 'youtube.com',
+    'music.youtube.com': 'youtube.com',
+  };
+  const canonicalHost = shortAlias[host] || host;
+
+  // YouTube: identity is the video id, however it was reached.
+  if (canonicalHost === 'youtube.com' || canonicalHost === 'youtube-nocookie.com') {
+    let videoId = parsed.searchParams.get('v') || '';
+    // youtu.be/<id> carries the id as the whole path.
+    if (!videoId && /^youtu\.be$/.test(host)) {
+      videoId = parsed.pathname.replace(/^\/+/, '').split('/')[0] || '';
+    }
+    if (!videoId) {
+      const m = parsed.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{6,})/);
+      if (m) videoId = m[1];
+    }
+    if (videoId) return `youtube.com/watch?v=${videoId.toLowerCase()}`;
+  }
+
+  // Everything else: scheme-insensitive host + path + relevant query params.
+  const path = parsed.pathname.replace(/\/+$/, '');
+  return `${canonicalHost}${path}${parsed.search}`.toLowerCase();
 }
 
 function cardUrlKeys(card) {

@@ -380,17 +380,26 @@ export function findLocalWindowsIdmBinary() {
   return candidates.find((p) => fsSync.existsSync(p)) || null;
 }
 
-export function getWindowsIdmStatus() {
+/**
+ * Public-safe IDM status. Server filesystem paths (custom binary path, detected
+ * binary path, default Windows path) are NEVER exposed — they are internal
+ * deployment detail (M6). Pass `{ includePaths: true }` for admin-only routes.
+ */
+export function getWindowsIdmStatus({ includePaths = false } = {}) {
   const exe = findLocalWindowsIdmBinary();
-  return {
+  const status = {
     platform: process.platform,
     detected: Boolean(exe),
-    binaryPath: exe,
-    defaultWindowsPath: 'C:\\Program Files (x86)\\Internet Download Manager\\IDMan.exe',
     threadsConfigured: runtimeEnginePreferences.idmConnections,
     speedLimiterEnabled: runtimeEnginePreferences.speedLimiterEnabled,
     maxSpeedKBps: runtimeEnginePreferences.maxSpeedKBps,
   };
+  if (includePaths) {
+    status.binaryPath = exe;
+    status.defaultWindowsPath =
+      'C:\\Program Files (x86)\\Internet Download Manager\\IDMan.exe';
+  }
+  return status;
 }
 
 export function triggerLocalWindowsIdmDownload(directDownloadUrl, fileName) {

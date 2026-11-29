@@ -6,7 +6,7 @@
 // - TeraBox & Cloud:    32 Supported Platforms (All 22 TeraBox/iTeraPlay/ViralHub Mirrors + 10 Cloud)
 // - 18+ Adult Vault:   102 listed platforms (most are login-walled — see capability)
 // TOTAL = 222 DISTINCT PLATFORMS.
-// HONESTY: 42 have a dedicated extractor, 21 are login-walled, 159 are generic
+// HONESTY: 33 have a dedicated extractor, 21 are login-walled, 168 are generic
 // (universal page sniffer only, best effort). Never present a generic or
 // login-walled platform as if a dedicated extractor existed for it.
 // ============================================================================
@@ -16,6 +16,18 @@
 const DEDICATED_PLATFORM_IDS = new Set([
   'youtube', 'youtube_shorts', 'tiktok', 'twitter_x', 'reddit', 'vimeo',
   'dailymotion', 'soundcloud', 'peertube', 'direct_hls',
+  // Real extractors that were previously mislabelled as generic:
+  'ok_ru_movies', 'bitchute', 'vk_video', 'bilibili', 'odysee',
+]);
+
+// Only the TeraBox *mirror* family has a real share resolver (teraboxEngine.js).
+// The general cloud hosts below have NO extractor: they are generic sniffer
+// targets only, and must never be advertised as dedicated downloads.
+const TERABOX_MIRROR_PLATFORM_IDS = new Set([
+  'terabox_app', 'terabox_com', 'teraviralhub', 'iteraplay_free', 'mirrobox',
+  'nephobox', 'freeterabox', 'tera1024', 'funbox4', 'momerybox', 'tibibox',
+  'terabox_fun', 'teraboxapp_com', 'terabox1024', 'terasharelink',
+  'terasharefile', 'terafileshare', 'teraboxlink',
 ]);
 // Platforms that are login/cookie-walled in practice (no public extractor).
 const LOGIN_WALLED_PLATFORM_IDS = new Set([
@@ -30,7 +42,7 @@ const LOGIN_WALLED_PLATFORM_IDS = new Set([
 //                  may find a stream (best-effort, not guaranteed)
 //   login-walled — needs an account/cookies; public download is not available
 function capabilityFor(id, category, extra) {
-  if (DEDICATED_PLATFORM_IDS.has(id) || category === 'cloud_terabox') return 'dedicated';
+  if (DEDICATED_PLATFORM_IDS.has(id) || TERABOX_MIRROR_PLATFORM_IDS.has(id)) return 'dedicated';
   if (LOGIN_WALLED_PLATFORM_IDS.has(id) || extra.authHint === 'free_or_cookie') return 'login-walled';
   return 'generic';
 }
@@ -448,13 +460,14 @@ export function detectPlatformFromUrl(rawUrl, platformsList = PLATFORM_DEFINITIO
   for (const plat of platformsList) {
     for (const entry of (plat.domains || []).map(parseDomainEntry)) {
       if (!hostMatchesEntry(hostname, entry)) continue;
-      // A path fragment (e.g. /watch, /shorts) must also match when given.
-      if (entry.pathPrefix && !pathname.startsWith(entry.pathPrefix)) {
-        // A bare-host entry for the same platform is still acceptable.
-        continue;
-      }
-      // Prefer the most specific match: longer host, then a path prefix.
-      const score = entry.host.length + (entry.pathPrefix ? 100 : 0);
+
+      // A path fragment (/watch, /shorts, /playlist) makes a match MORE
+      // specific, it is not a requirement: youtube.com/@channel and
+      // youtube.com/playlist?list=... still belong to YouTube. This is why
+      // the entry score counts the host length and adds a 100-point bonus
+      // only when the path really matches.
+      const pathHit = Boolean(entry.pathPrefix) && pathname.startsWith(entry.pathPrefix);
+      const score = entry.host.length + (pathHit ? 100 : 0);
       if (score > bestScore) {
         best = plat;
         bestScore = score;
