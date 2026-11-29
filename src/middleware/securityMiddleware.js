@@ -7,26 +7,35 @@ import {
   verifyUserAccessToken,
 } from '../security/cryptoVault.js';
 
+export function normalizeIpAddress(rawIp) {
+  const s = String(rawIp || '').trim();
+  if (!s) return '127.0.0.1';
+  if (s.startsWith('::ffff:')) return s.slice(7);
+  if (s === '::1') return '127.0.0.1';
+  return s;
+}
+
+// Safely resolve client IP via Express's `req.ip` (governed by `trust proxy`).
+// NEVER read `x-forwarded-for.split(',')[0]` directly — an attacker can prepend
+// fake IPs even behind nginx and bypass 3-strike lockouts & IP allowlists!
 export function resolveClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  return normalizeIpAddress(req.ip || req.socket?.remoteAddress || '127.0.0.1');
 }
 
 export function attachRequestContext(req, _res, next) {
   req.clientIp = resolveClientIp(req);
-  req.websiteProjectId = String(req.headers['x-website-project-id'] || 'site_main_clean');
+  req.websiteProjectId = String(req.headers['x-website-project-id'] || 'site_main_clean').slice(0, 64);
 
   // Optional public user JWT resolution
   const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : req.cookies?.ud_user_jwt;
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : req.cookies?.ud_user_jwt;
   if (bearerToken) {
     try {
       req.user = verifyUserAccessToken(bearerToken);
+      req.userToken = bearerToken;
     } catch {
       req.user = null;
+      req.userToken = null;
     }
   }
   next();
@@ -35,7 +44,8 @@ export function attachRequestContext(req, _res, next) {
 // Layer 2: Optional Admin IP Allowlist Guard
 export function enforceAdminIpAllowlist(req, _res, next) {
   if (ENV.ADMIN_IP_ALLOWLIST.length === 0) return next();
-  if (ENV.ADMIN_IP_ALLOWLIST.includes(req.clientIp)) return next();
+  const normalizedAllowlist = ENV.ADMIN_IP_ALLOWLIST.map(normalizeIpAddress);
+  if (normalizedAllowlist.includes(req.clientIp)) return next();
   throw new AppError(403, 'IP_NOT_ALLOWLISTED', 'Access restricted by network IP policy.');
 }
 
@@ -131,13 +141,10 @@ export async function recordAdminFailureAndBanOnThirdStrike(ipAddress, userAgent
 }
 
 export async function clearAdminIpLockout(ipAddress) {
-  await sqlQuery(
-    'DELETE FROM ip_lockouts WHERE ip_address = ?',
-    [ipAddress]
-  );
+  await sqlQuery('DELETE FROM ip_lockouts WHERE ip_address = ?', [ipAddress]);
 }
 
-// Require Gate-1 Signed Padlock Ticket before Gate-2 Login can even run!
+// Require Gate-1 Signed Padlock Ticket bound to the caller's IP before Gate-2 Login!
 export function requirePadlockGate1Ticket(req, _res, next) {
   const rawTicket =
     req.headers['x-admin-padlock-ticket'] ||
@@ -148,21 +155,32 @@ export function requirePadlockGate1Ticket(req, _res, next) {
     throw new AppError(401, 'PADLOCK_REQUIRED', 'Gate-1 Digital Padlock PIN verification is required first.');
   }
 
+  let claims;
   try {
-    req.padlockClaims = verifyPadlockTicket(rawTicket);
-    next();
+    claims = verifyPadlockTicket(rawTicket);
   } catch {
     throw new AppError(401, 'PADLOCK_REQUIRED', 'Padlock ticket expired or invalid — re-enter PIN.');
   }
+
+  if (claims.ip && normalizeIpAddress(claims.ip) !== req.clientIp) {
+    throw new AppError(
+      401,
+      'PADLOCK_IP_MISMATCH',
+      'Padlock ticket does not match your current network IP — re-enter PIN.'
+    );
+  }
+
+  req.padlockClaims = claims;
+  req.padlockTicket = String(rawTicket);
+  next();
 }
 
 // Require Full Gate-1 + Gate-2 Signed Super-Admin JWT Token!
 export function requireSuperAdminAuth(req, _res, next) {
   const headerVal = String(req.headers['x-admin-token'] || '');
-  // Header or httpOnly cookie ONLY. A token in the query string would leak
-  // into proxy/access logs and browser history, so it is never accepted.
+  // Header or httpOnly cookie ONLY. Query-string tokens are never accepted.
   const rawToken =
-    (headerVal.startsWith('Bearer ') ? headerVal.slice(7) : headerVal) ||
+    (headerVal.startsWith('Bearer ') ? headerVal.slice(7).trim() : headerVal.trim()) ||
     req.cookies?.ud_admin_jwt;
 
   if (!rawToken) {
@@ -171,6 +189,7 @@ export function requireSuperAdminAuth(req, _res, next) {
 
   try {
     req.admin = verifyAdminAccessToken(rawToken);
+    req.adminToken = rawToken;
     next();
   } catch {
     throw new AppError(401, 'UNAUTHORIZED', 'Super-Admin session expired or invalid.');

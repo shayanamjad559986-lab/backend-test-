@@ -33,8 +33,11 @@ function todayDateKey() {
 export async function checkAndRecordDailyDownload({ userId = null, requesterIp = '' } = {}) {
   const today = todayDateKey();
   if (userId) {
-    const rows = await sqlQuery('SELECT * FROM download_jobs WHERE user_id = ?', [userId]);
-    const todayCount = rows.filter((r) => String(r.created_at || '').startsWith(today)).length;
+    const rows = await sqlQuery(
+      'SELECT COUNT(*) AS cnt FROM download_jobs WHERE user_id = ? AND created_at LIKE ?',
+      [userId, `${today}%`]
+    );
+    const todayCount = Number(rows[0]?.cnt || 0);
     if (todayCount >= ENV.USER_DAILY_DOWNLOAD_LIMIT) {
       throw new AppError(
         429,
@@ -113,16 +116,34 @@ export async function resolveInstantDirectStreamPayload({
 
   if (directPassUrl) {
     if (/^https?:\/\//i.test(directPassUrl)) {
-      rawUpstreamUrl = directPassUrl;
+      const safeStream = await assertSafeOutboundUrl(directPassUrl, { performDnsCheck: true });
+      rawUpstreamUrl = safeStream.toString();
       const fn = buildCleanDownloadFileName(resolvedTitle || 'Video', qualityLabel, resolvedExt);
       directPassUrl = wrapDirectPassThroughUrl(rawUpstreamUrl, fn, healedUrl);
-    } else if (directPassUrl.startsWith('/api/v1/stream/proxy?url=')) {
+    } else if (
+      directPassUrl.startsWith('/api/v1/stream/proxy?') ||
+      directPassUrl.startsWith('/api/v1/stream/direct-download?') ||
+      directPassUrl.startsWith('/api/v1/stream/hls-download?')
+    ) {
       const u = new URL(directPassUrl, 'http://127.0.0.1:4000');
-      rawUpstreamUrl = u.searchParams.get('url') || '';
-      const fn = buildCleanDownloadFileName(resolvedTitle || 'Video', qualityLabel, resolvedExt);
-      if (rawUpstreamUrl) {
+      const innerUrl = u.searchParams.get('url') || '';
+      if (!innerUrl) {
+        throw new AppError(400, 'INVALID_STREAM_URL', 'Stream proxy URL is missing upstream url.');
+      }
+      const safeInner = await assertSafeOutboundUrl(innerUrl, { performDnsCheck: true });
+      rawUpstreamUrl = safeInner.toString();
+      if (directPassUrl.startsWith('/api/v1/stream/proxy?')) {
+        const fn = buildCleanDownloadFileName(resolvedTitle || 'Video', qualityLabel, resolvedExt);
         directPassUrl = wrapDirectPassThroughUrl(rawUpstreamUrl, fn, healedUrl);
       }
+    } else if (directPassUrl.startsWith('/api/v1/terabox/stream?')) {
+      // Authorized internal TeraBox stream proxy path
+    } else {
+      throw new AppError(
+        400,
+        'INVALID_STREAM_URL',
+        'streamUrl must be an external http(s) URL or a valid UltraDownloader stream endpoint.'
+      );
     }
   } else {
     const analyzed = await analyzeMediaUrl({ rawUrl: healedUrl });
@@ -271,11 +292,14 @@ export async function createManagedDownloadJob({
     ? resolved.directDownloadPath
     : `${originBaseUrl}${resolved.directDownloadPath}`;
 
-  // Trigger Windows PC Internet Download Manager (`IDMan.exe`) immediately unless user explicitly picked Chrome-only
-  const idmResult =
-    deliveryMode === 'chrome'
-      ? { launchedDesktopIdm: false, idmBinaryPath: null, fallbackMode: 'chrome_browser' }
-      : triggerLocalWindowsIdmDownload(absoluteDirectUrl, resolved.fileName);
+  // Trigger Windows PC Internet Download Manager (`IDMan.exe`) when requested
+  // (`deliveryMode === 'idm'`) or when autoLaunchWindowsIdm preference is enabled
+  const shouldLaunchIdm =
+    deliveryMode === 'idm' ||
+    (deliveryMode === 'auto' && Boolean(runtimeEnginePreferences.autoLaunchWindowsIdm));
+  const idmResult = shouldLaunchIdm
+    ? triggerLocalWindowsIdmDownload(absoluteDirectUrl, resolved.fileName)
+    : { launchedDesktopIdm: false, idmBinaryPath: null, fallbackMode: 'chrome_browser' };
 
   const ef2Content = generateIdmEf2Content({
     downloadUrl: absoluteDirectUrl,
@@ -416,7 +440,7 @@ export async function controlManagedDownloadJob(id, action, user = null) {
   }
 
   const existing = await sqlQuery(
-    'SELECT id, local_output_path FROM download_jobs WHERE id = ? AND user_id = ?',
+    'SELECT * FROM download_jobs WHERE id = ? AND user_id = ?',
     [id, userId]
   );
   if (!existing[0]) {
@@ -433,6 +457,29 @@ export async function controlManagedDownloadJob(id, action, user = null) {
     );
     entry?.abortController?.abort();
     activeProcesses.delete(id);
+  } else if (action === 'resume') {
+    if (!entry) {
+      const row = existing[0];
+      pushLiveProgress(id, { status: 'downloading', speedBps: 0 });
+      await sqlQuery(
+        "UPDATE download_jobs SET status = 'downloading' WHERE id = ? AND user_id = ?",
+        [id, userId]
+      );
+      let rawUpstream = '';
+      if (row.stream_url) {
+        try {
+          const parsed = new URL(row.stream_url, 'http://127.0.0.1:4000');
+          rawUpstream =
+            parsed.searchParams.get('url') ||
+            (row.stream_url.startsWith('http') ? row.stream_url : '');
+        } catch {
+          rawUpstream = '';
+        }
+      }
+      if (rawUpstream || isTeraboxEcosystemUrl(row.source_url)) {
+        cacheLocalFileIfRequested(id, rawUpstream, row.source_url, row.file_name).catch(() => {});
+      }
+    }
   } else if (action === 'cancel' || action === 'delete') {
     entry?.abortController?.abort();
     activeProcesses.delete(id);
@@ -448,9 +495,27 @@ export async function controlManagedDownloadJob(id, action, user = null) {
       "UPDATE download_jobs SET status = 'cancelled', speed_bps = 0 WHERE id = ? AND user_id = ?",
       [id, userId]
     );
+  } else {
+    throw new AppError(400, 'INVALID_ACTION', 'Action must be pause, resume, cancel, or delete.');
   }
 
   return getDownloadJobById(id, userId);
+}
+
+export async function clearCompletedJobsGlobally() {
+  const rows = await sqlQuery(
+    "SELECT id, status, local_output_path FROM download_jobs WHERE status IN ('completed', 'cancelled', 'dispatched')"
+  );
+  for (const r of rows) {
+    if (r.local_output_path) {
+      await fs.unlink(r.local_output_path).catch(() => {});
+    }
+    liveProgressOverlay.delete(r.id);
+  }
+  await sqlQuery(
+    "DELETE FROM download_jobs WHERE status IN ('completed', 'cancelled', 'dispatched')"
+  );
+  return rows.length;
 }
 
 export async function batchControlDownloadJobs(user = null, action = 'delete_all') {
@@ -538,7 +603,10 @@ function mapDownloadRow(r) {
     speedBytesPerSec: status === 'downloading' ? spd : 0,
     peakSpeedBytesPerSec: live?.peakSpeedBps || spd,
     activeThreads: threads,
-    etaSeconds: 0,
+    etaSeconds:
+      status === 'downloading'
+        ? Math.max(0, Number(live?.etaSeconds ?? r.eta_seconds ?? 0))
+        : 0,
     errorMessage: r.error_message || '',
     engineLabel,
     idmExportUrl: `/api/v1/downloads/${r.id}/idm-export`,

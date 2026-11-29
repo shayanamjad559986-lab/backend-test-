@@ -69,6 +69,22 @@ function extensionOf(fileName) {
   return parts.length > 1 ? parts.pop().toLowerCase() : '';
 }
 
+function safeAttachmentMime(rawMime, fallbackExt = '') {
+  const normalized = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  const dangerous = new Set([
+    'text/html',
+    'application/xhtml+xml',
+    'image/svg+xml',
+    'text/javascript',
+    'application/javascript',
+    'application/x-javascript',
+  ]);
+  if (normalized && !dangerous.has(normalized) && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(normalized)) {
+    return normalized;
+  }
+  return MIME_BY_EXTENSION[fallbackExt] || 'application/octet-stream';
+}
+
 function buildContentDisposition(fileName) {
   const asciiFallback = String(fileName).replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '') || 'file';
   const encoded = encodeURIComponent(fileName);
@@ -123,9 +139,8 @@ export async function createDownloadTicket({
     target = {
       kind: 'local',
       fileId: entry.fileId,
-      absolutePath: entry.absolutePath,
       fileName: entry.fileName,
-      mimeType: entry.mimeType,
+      mimeType: safeAttachmentMime(entry.mimeType, extensionOf(entry.fileName)),
       sizeBytes: entry.sizeBytes,
     };
   } else {
@@ -138,7 +153,7 @@ export async function createDownloadTicket({
       kind: 'remote',
       upstreamUrl: parsed.toString(),
       fileName: finalName,
-      mimeType: String(mimeType || '').trim() || MIME_BY_EXTENSION[finalExt] || 'application/octet-stream',
+      mimeType: safeAttachmentMime(mimeType, finalExt),
       sizeBytes: 0,
       sourceUrl: String(sourceUrl || '').trim(),
       title: String(title || '').slice(0, 200),
@@ -228,29 +243,38 @@ function applyAttachmentHeaders(res, fileName, mimeType, extra = {}) {
 }
 
 function parseRangeHeader(rangeHeader, totalSize) {
-  const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader || '').trim());
-  if (!match) return null;
+  if (!rangeHeader) return { state: 'none' };
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+  if (!match) return { state: 'invalid' };
   const [, rawStart, rawEnd] = match;
-  if (!rawStart && !rawEnd) return null;
+  if (!rawStart && !rawEnd) return { state: 'invalid' };
+  if (totalSize <= 0) return { state: 'unsatisfiable' };
 
   let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
   let end = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
 
   if (!rawStart && rawEnd) {
-    // Suffix range: last N bytes
     const suffixLength = Number.parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return { state: 'unsatisfiable' };
     start = Math.max(totalSize - suffixLength, 0);
     end = totalSize - 1;
   }
 
-  if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= totalSize) return null;
-  return { start, end: Math.min(end, totalSize - 1) };
+  if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start > end || start >= totalSize) {
+    return { state: 'unsatisfiable' };
+  }
+  return { state: 'ok', start, end: Math.min(end, totalSize - 1) };
 }
 
 async function streamLocalFile(req, res, payload) {
+  const entry = getLibraryEntry(payload.fileId);
+  if (!entry || !entry.absolutePath) {
+    throw new AppError(404, 'FILE_NOT_FOUND', 'This file is no longer available on the server.');
+  }
+
   let stat;
   try {
-    stat = fs.statSync(payload.absolutePath);
+    stat = fs.statSync(entry.absolutePath);
   } catch {
     throw new AppError(404, 'FILE_NOT_FOUND', 'This file is no longer available on the server.');
   }
@@ -259,30 +283,39 @@ async function streamLocalFile(req, res, payload) {
   }
 
   const totalSize = stat.size;
-  const range = parseRangeHeader(req.headers.range, totalSize);
+  const parsedRange = parseRangeHeader(req.headers.range, totalSize);
 
   res.setHeader('Accept-Ranges', 'bytes');
 
-  if (range) {
-    const chunkSize = range.end - range.start + 1;
-    applyAttachmentHeaders(res, payload.fileName, payload.mimeType, {
-      'Content-Range': `bytes ${range.start}-${range.end}/${totalSize}`,
+  if (parsedRange.state === 'unsatisfiable' || parsedRange.state === 'invalid') {
+    res.setHeader('Content-Range', `bytes */${totalSize}`);
+    res.status(416);
+    return res.end();
+  }
+
+  const mimeType = safeAttachmentMime(payload.mimeType || entry.mimeType, extensionOf(entry.fileName));
+
+  if (parsedRange.state === 'ok') {
+    const chunkSize = parsedRange.end - parsedRange.start + 1;
+    applyAttachmentHeaders(res, entry.fileName, mimeType, {
+      'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
       'Content-Length': String(chunkSize),
     });
     res.status(206);
     if (req.method === 'HEAD') return res.end();
-    await pipeline(fs.createReadStream(payload.absolutePath, { start: range.start, end: range.end }), res).catch(
-      () => {}
-    );
+    await pipeline(
+      fs.createReadStream(entry.absolutePath, { start: parsedRange.start, end: parsedRange.end }),
+      res
+    ).catch(() => {});
     return;
   }
 
-  applyAttachmentHeaders(res, payload.fileName, payload.mimeType, {
+  applyAttachmentHeaders(res, entry.fileName, mimeType, {
     'Content-Length': String(totalSize),
   });
   res.status(200);
   if (req.method === 'HEAD') return res.end();
-  await pipeline(fs.createReadStream(payload.absolutePath), res).catch(() => {});
+  await pipeline(fs.createReadStream(entry.absolutePath), res).catch(() => {});
 }
 
 async function streamRemoteFile(req, res, payload) {
@@ -296,7 +329,9 @@ async function streamRemoteFile(req, res, payload) {
   if (req.headers.range) upstreamHeaders.Range = req.headers.range;
 
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
 
   let upstream;
   try {
@@ -308,6 +343,7 @@ async function streamRemoteFile(req, res, payload) {
     });
   } catch (err) {
     if (err.name === 'AbortError') return;
+    if (err instanceof AppError) throw err;
     throw new AppError(
       502,
       'UPSTREAM_UNAVAILABLE',
@@ -328,8 +364,9 @@ async function streamRemoteFile(req, res, payload) {
   const upstreamMime = upstream.headers.get('content-type') || payload.mimeType;
   const contentLength = upstream.headers.get('content-length');
   const contentRange = upstream.headers.get('content-range');
+  const safeMime = safeAttachmentMime(payload.mimeType || upstreamMime, extensionOf(payload.fileName));
 
-  applyAttachmentHeaders(res, payload.fileName, payload.mimeType || upstreamMime, {
+  applyAttachmentHeaders(res, payload.fileName, safeMime, {
     'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
     'Content-Length': contentLength || undefined,
     'Content-Range': contentRange || undefined,

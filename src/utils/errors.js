@@ -15,10 +15,24 @@ export function sendSuccess(res, data, statusCode = 200) {
 }
 
 export function sendError(res, err) {
-  const statusCode = err?.statusCode || 500;
-  const code = err?.code || 'INTERNAL_SERVER_ERROR';
-  const message = err?.message || 'Unexpected server error occurred.';
-  const details = err?.details || {};
+  const isSyntaxBodyError = err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400);
+  const statusCode = isSyntaxBodyError ? 400 : err?.statusCode || err?.status || 500;
+  const isProd = process.env.NODE_ENV === 'production';
+  const isOperational = err instanceof AppError || isSyntaxBodyError;
+
+  const code = isSyntaxBodyError
+    ? 'INVALID_JSON'
+    : err?.code || (statusCode >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR');
+
+  const message =
+    isSyntaxBodyError
+      ? 'Malformed JSON request body.'
+      : isProd && statusCode >= 500 && !isOperational
+      ? 'Unexpected internal server error occurred.'
+      : err?.message || 'Unexpected server error occurred.';
+
+  const details =
+    isProd && statusCode >= 500 && !isOperational ? {} : err?.details || {};
 
   return res.status(statusCode).json({
     success: false,

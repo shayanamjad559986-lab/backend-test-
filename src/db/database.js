@@ -248,7 +248,9 @@ async function ensureXamppSchemaImported(host, port) {
     if (needsImport) {
       const sqlFile = path.join(BACKEND_ROOT, 'database', 'ultradownloader_xampp.sql');
       if (fs.existsSync(sqlFile)) {
-        const sqlDump = fs.readFileSync(sqlFile, 'utf8');
+        const rawDump = fs.readFileSync(sqlFile, 'utf8');
+        // Rewrite hardcoded `ultradownloader_db` to the configured ENV.DB_NAME so custom DB_NAME works!
+        const sqlDump = rawDump.replace(/`ultradownloader_db`/g, `\`${ENV.DB_NAME}\``);
         await bootstrapConn.query(sqlDump);
         logger.info(
           { database: ENV.DB_NAME, port },
@@ -341,6 +343,79 @@ async function syncAll222PlatformsAndPrefsToMysql(pool) {
 
 async function flushStandbyMutationsToMysql(pool) {
   try {
+    for (const w of mem.websites) {
+      await pool.execute(
+        `INSERT IGNORE INTO websites (id, name, domain, content_mode, status, monthly_revenue, monthly_expense, seo_score, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [w.id, w.name, w.domain, w.content_mode, w.status, w.monthly_revenue, w.monthly_expense, w.seo_score, w.created_at]
+      );
+    }
+    for (const u of mem.users) {
+      await pool.execute(
+        `INSERT IGNORE INTO users (id, full_name, email, password_hash, daily_quota, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [u.id, u.full_name, u.email, u.password_hash, u.daily_quota, u.created_at]
+      );
+    }
+    for (const fav of mem.user_favorites) {
+      await pool.execute(
+        `INSERT IGNORE INTO user_favorites (id, user_id, video_url, title, thumbnail_url, platform_id, duration_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [fav.id, fav.user_id, fav.video_url, fav.title, fav.thumbnail_url, fav.platform_id, fav.duration_text, fav.created_at]
+      );
+    }
+    for (const d of mem.download_jobs) {
+      await pool.execute(
+        `INSERT IGNORE INTO download_jobs (
+          id, requester_ip, user_id, title, file_name, source_url, format_selector, stream_url,
+          local_output_path, thumbnail_url, platform_id, quality_label, format_ext, status,
+          progress_pct, bytes_downloaded, total_bytes, speed_bps, eta_seconds, error_message, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.id, d.requester_ip, d.user_id, d.title, d.file_name, d.source_url, d.format_selector, d.stream_url,
+          d.local_output_path, d.thumbnail_url, d.platform_id, d.quality_label, d.format_ext, d.status,
+          d.progress_pct, d.bytes_downloaded, d.total_bytes, d.speed_bps, d.eta_seconds, d.error_message, d.created_at,
+        ]
+      );
+    }
+    for (const s of mem.share_links) {
+      await pool.execute(
+        `INSERT IGNORE INTO share_links (short_code, source_url, title, platform_id, thumbnail_url, duration_text, stream_url, views, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [s.short_code, s.source_url, s.title, s.platform_id, s.thumbnail_url, s.duration_text, s.stream_url, s.views, s.created_at]
+      );
+    }
+    for (const c of mem.encrypted_cookies) {
+      await pool.execute(
+        `INSERT IGNORE INTO encrypted_cookies (id, platform_label, platform_id, iv_hex, auth_tag_hex, ciphertext_hex, masked_preview, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [c.id, c.platform_label, c.platform_id, c.iv_hex, c.auth_tag_hex, c.ciphertext_hex, c.masked_preview, c.status, c.updated_at]
+      );
+    }
+    for (const z of mem.ad_waterfall_zones) {
+      await pool.execute(
+        `INSERT INTO ad_waterfall_zones (zone_key, enabled, cooldown_minutes, config_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ${odkuTail(['enabled', 'cooldown_minutes', 'config_json', 'updated_at'])}`,
+        [z.zone_key, z.enabled, z.cooldown_minutes, z.config_json, z.updated_at]
+      );
+    }
+    for (const st of mem.system_settings) {
+      await pool.execute(
+        `INSERT INTO system_settings (setting_key, setting_json, updated_at)
+         VALUES (?, ?, ?)
+         ${odkuTail(['setting_json', 'updated_at'])}`,
+        [st.setting_key, st.setting_json, st.updated_at]
+      );
+    }
+    for (const lock of mem.ip_lockouts) {
+      await pool.execute(
+        `INSERT INTO ip_lockouts (ip_address, failed_attempts, banned_until, updated_at)
+         VALUES (?, ?, ?, ?)
+         ${odkuTail(['failed_attempts', 'banned_until', 'updated_at'])}`,
+        [lock.ip_address, lock.failed_attempts, lock.banned_until, lock.updated_at]
+      );
+    }
     for (const v of mem.saved_vault_videos) {
       await pool.execute(
         `INSERT IGNORE INTO saved_vault_videos (
@@ -360,6 +435,13 @@ async function flushStandbyMutationsToMysql(pool) {
         `INSERT IGNORE INTO finance_ledger (id, website_id, website_label, entry_type, category, amount, status, entry_date, notes, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [f.id, f.website_id, f.website_label, f.entry_type, f.category, f.amount, f.status, f.entry_date, f.notes, f.created_at]
+      );
+    }
+    for (const kw of mem.seo_keywords) {
+      await pool.execute(
+        `INSERT IGNORE INTO seo_keywords (id, keyword, slug, impressions, clicks, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [kw.id, kw.keyword, kw.slug, kw.impressions, kw.clicks, kw.created_at]
       );
     }
   } catch {
@@ -535,7 +617,10 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
   if (/^SELECT setting_json FROM system_settings WHERE setting_key = \?/i.test(q)) {
     return mem.system_settings.filter((s) => s.setting_key === params[0]);
   }
-  if (/^SELECT slug FROM seo_keywords/i.test(q)) return mem.seo_keywords.map((s) => ({ slug: s.slug }));
+  if (/^SELECT slug FROM seo_keywords WHERE slug = \?/i.test(q)) {
+    return mem.seo_keywords.filter((s) => s.slug === params[0]).map((s) => ({ slug: s.slug }));
+  }
+  if (/^SELECT slug FROM seo_keywords$/i.test(q)) return mem.seo_keywords.map((s) => ({ slug: s.slug }));
   if (/^SELECT \* FROM seo_keywords/i.test(q)) {
     return [...mem.seo_keywords].sort((a, b) => b.clicks - a.clicks);
   }
@@ -550,8 +635,19 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
     const sum = mem.seo_keywords.reduce((s, r) => s + Number(r.clicks || 0), 0);
     return [{ c: sum, clicks: sum }];
   }
-  if (/^SELECT COUNT\(\*\) AS (cnt|c) FROM (\w+)/i.test(q)) {
-    const tbl = q.match(/^SELECT COUNT\(\*\) AS (?:cnt|c) FROM (\w+)/i)[1];
+  if (/^SELECT COUNT\(\*\) AS cnt FROM download_jobs WHERE user_id = \? AND created_at LIKE \?/i.test(q)) {
+    const prefix = String(params[1] || '').replace(/%/g, '');
+    return [{ cnt: mem.download_jobs.filter((d) => d.user_id === params[0] && String(d.created_at).startsWith(prefix)).length }];
+  }
+  if (/^SELECT COUNT\(\*\) AS cnt FROM download_jobs WHERE requester_ip = \?/i.test(q)) {
+    const prefix = String(params[1] || '').replace(/%/g, '');
+    return [{ cnt: mem.download_jobs.filter((d) => d.requester_ip === params[0] && String(d.created_at).startsWith(prefix)).length }];
+  }
+  if (/^SELECT COUNT\(\*\) AS cnt FROM analytics_events WHERE event_name = 'app_visit'/i.test(q)) {
+    return [{ cnt: mem.analytics_events.filter((e) => e.event_name === 'app_visit').length }];
+  }
+  if (/^SELECT COUNT\(\*\) AS (cnt|c) FROM (\w+)$/i.test(q)) {
+    const tbl = q.match(/^SELECT COUNT\(\*\) AS (?:cnt|c) FROM (\w+)$/i)[1];
     const n = (mem[tbl] || []).length;
     return [{ cnt: n, c: n }];
   }
@@ -579,16 +675,19 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
   }
   if (/^SELECT \* FROM encrypted_cookies/i.test(q)) return [...mem.encrypted_cookies].reverse();
   if (/^SELECT \* FROM security_audit_logs/i.test(q)) return [...mem.security_audit_logs].reverse().slice(0, 100);
-  if (/^SELECT COUNT\(\*\) AS cnt FROM download_jobs WHERE requester_ip = \?/i.test(q)) {
-    const prefix = String(params[1] || '').replace(/%/g, '');
-    return [{ cnt: mem.download_jobs.filter((d) => d.requester_ip === params[0] && String(d.created_at).startsWith(prefix)).length }];
-  }
   if (/^SELECT COUNT\(\*\) AS total, SUM/i.test(q) && q.includes('download_jobs')) {
     return [{ total: mem.download_jobs.length, completed: mem.download_jobs.filter((d) => d.status === 'completed').length }];
   }
   if (/^SELECT status FROM download_jobs WHERE id = \?/i.test(q)) return mem.download_jobs.filter((d) => d.id === params[0]);
+  if (/^SELECT id, status, local_output_path FROM download_jobs WHERE user_id = \?/i.test(q)) {
+    return mem.download_jobs.filter((d) => d.user_id === params[0]).reverse();
+  }
+  if (/^SELECT id, status, local_output_path FROM download_jobs WHERE status IN/i.test(q)) {
+    return mem.download_jobs.filter((d) => ['completed', 'cancelled', 'dispatched'].includes(d.status));
+  }
   if (/^SELECT \* FROM download_jobs WHERE user_id = \?/i.test(q)) {
-    return mem.download_jobs.filter((d) => d.user_id === params[0]).reverse().slice(0, 100);
+    const matched = mem.download_jobs.filter((d) => d.user_id === params[0]).reverse();
+    return /LIMIT\s+100/i.test(q) ? matched.slice(0, 100) : matched;
   }
   // User-scoped single-job read: a row is returned ONLY when id AND user_id
   // both match — no cross-user reads in standby (same rule as MySQL).
@@ -613,9 +712,6 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
     const counts = {};
     for (const e of mem.analytics_events) counts[e.event_name] = (counts[e.event_name] || 0) + 1;
     return Object.entries(counts).map(([event_name, cnt]) => ({ event_name, cnt }));
-  }
-  if (/^SELECT COUNT\(\*\) AS cnt FROM analytics_events WHERE event_name = 'app_visit'/i.test(q)) {
-    return [{ cnt: mem.analytics_events.filter((e) => e.event_name === 'app_visit').length }];
   }
 
   if (/^INSERT INTO ad_waterfall_zones/i.test(q)) {
@@ -654,6 +750,9 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
   }
   if (/^INSERT INTO security_audit_logs/i.test(q)) {
     mem.security_audit_logs.push({ id: autoIdCounter++, event_type: params[0], ip_address: params[1], user_agent: params[2], details_text: params[3], created_at: params[4] });
+    if (mem.security_audit_logs.length > 2000) {
+      mem.security_audit_logs.splice(0, mem.security_audit_logs.length - 2000);
+    }
     return { affectedRows: 1 };
   }
   if (/^INSERT INTO analytics_events/i.test(q)) {
@@ -666,6 +765,9 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
         meta_json: params[i + 3],
         created_at: params[i + 4],
       });
+    }
+    if (mem.analytics_events.length > 5000) {
+      mem.analytics_events.splice(0, mem.analytics_events.length - 5000);
     }
     return { affectedRows: 1 };
   }
@@ -682,7 +784,7 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
       id: params[0], website_id: params[1], title: params[2], source_url: params[3], stream_url: params[4],
       local_file_path: params[5], thumbnail_url: params[6], platform_id: params[7], platform_json: params[8],
       category: params[9], duration_text: params[10], resolution_label: params[11], file_size_bytes: params[12],
-      file_present_on_disk: 1, is_pinned: params[13], is_adult: params[14], admin_notes: params[15], saved_at: params[16],
+      file_present_on_disk: 0, is_pinned: params[13], is_adult: params[14], admin_notes: params[15], saved_at: params[16],
     });
     return { affectedRows: 1 };
   }
@@ -694,6 +796,11 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
     return { affectedRows: 1 };
   }
   if (/^INSERT INTO seo_keywords/i.test(q)) {
+    if (mem.seo_keywords.some((s) => s.slug === params[2])) {
+      const err = new Error(`Duplicate entry '${params[2]}' for key 'slug'`);
+      err.code = 'ER_DUP_ENTRY';
+      throw err;
+    }
     mem.seo_keywords.push({ id: params[0], keyword: params[1], slug: params[2], impressions: 0, clicks: 0, created_at: params[3] });
     return { affectedRows: 1 };
   }
@@ -795,14 +902,23 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
     if (row) { row.impressions += 1; row.clicks += 1; }
     return { affectedRows: 1 };
   }
+  if (/^UPDATE share_links SET views = views \+ 1 WHERE short_code = \?/i.test(q)) {
+    const row = mem.share_links.find((s) => s.short_code === params[0]);
+    if (row) row.views = Number(row.views || 0) + 1;
+    return { affectedRows: row ? 1 : 0 };
+  }
   if (/^UPDATE share_links SET views/i.test(q)) {
     const row = mem.share_links.find((s) => s.short_code === params[1]);
     if (row) row.views = params[0];
-    return { affectedRows: 1 };
+    return { affectedRows: row ? 1 : 0 };
   }
   if (/^UPDATE download_jobs/i.test(q)) {
-    const id = params[params.length - 1];
-    const row = mem.download_jobs.find((d) => d.id === id);
+    const hasUserScope = /WHERE id = \? AND user_id = \?/i.test(q);
+    const id = hasUserScope ? params[params.length - 2] : params[params.length - 1];
+    const userId = hasUserScope ? params[params.length - 1] : null;
+    const row = mem.download_jobs.find((d) =>
+      hasUserScope ? d.id === id && d.user_id === userId : d.id === id
+    );
     if (row) {
       if (q.includes("SET status = 'completed'")) {
         row.status = 'completed'; row.progress_pct = 100; row.local_output_path = params[0]; row.bytes_downloaded = params[1]; row.total_bytes = params[2]; row.speed_bps = 0; row.eta_seconds = 0;
@@ -822,31 +938,54 @@ function executeStandbyMemoryQuery(sqlText, params = []) {
         row.progress_pct = params[0]; row.bytes_downloaded = params[1]; row.total_bytes = params[2]; row.speed_bps = params[3]; row.eta_seconds = params[4];
       }
     }
-    return { affectedRows: 1 };
+    return { affectedRows: row ? 1 : 0 };
+  }
+  if (/^DELETE FROM download_jobs WHERE status IN/i.test(q)) {
+    const before = mem.download_jobs.length;
+    mem.download_jobs = mem.download_jobs.filter(
+      (r) => !['completed', 'cancelled', 'dispatched'].includes(r.status)
+    );
+    return { affectedRows: before - mem.download_jobs.length };
   }
   if (/^DELETE FROM download_jobs WHERE id = \? AND user_id = \?/i.test(q)) {
+    const before = mem.download_jobs.length;
     mem.download_jobs = mem.download_jobs.filter((r) => !(r.id === params[0] && r.user_id === params[1]));
-    return { affectedRows: 1 };
+    return { affectedRows: before - mem.download_jobs.length };
   }
   if (/^DELETE FROM download_jobs WHERE user_id = \? AND status IN/i.test(q)) {
+    const before = mem.download_jobs.length;
     mem.download_jobs = mem.download_jobs.filter(
-      (r) => !(r.user_id === params[0] && ['completed', 'cancelled'].includes(r.status))
+      (r) => !(r.user_id === params[0] && ['completed', 'cancelled', 'dispatched'].includes(r.status))
     );
-    return { affectedRows: 1 };
+    return { affectedRows: before - mem.download_jobs.length };
   }
-  if (/^DELETE FROM download_jobs WHERE user_id = \?/i.test(q)) {
+  if (/^DELETE FROM download_jobs WHERE user_id = \?$/i.test(q)) {
+    const before = mem.download_jobs.length;
     mem.download_jobs = mem.download_jobs.filter((r) => r.user_id !== params[0]);
-    return { affectedRows: 1 };
+    return { affectedRows: before - mem.download_jobs.length };
   }
   if (/^DELETE FROM (\w+)$/i.test(q)) {
     const tbl = q.match(/^DELETE FROM (\w+)$/i)[1];
     if (mem[tbl]) mem[tbl] = [];
     return { affectedRows: 1 };
   }
-  if (/^DELETE FROM (\w+) WHERE (\w+) = \?/i.test(q)) {
-    const [, tbl, col] = q.match(/^DELETE FROM (\w+) WHERE (\w+) = \?/i);
-    if (mem[tbl]) mem[tbl] = mem[tbl].filter((r) => r[col] !== params[0]);
-    return { affectedRows: 1 };
+  if (/^DELETE FROM (\w+) WHERE (\w+) = \? AND (\w+) = \?$/i.test(q)) {
+    const [, tbl, col1, col2] = q.match(/^DELETE FROM (\w+) WHERE (\w+) = \? AND (\w+) = \?$/i);
+    if (mem[tbl]) {
+      const before = mem[tbl].length;
+      mem[tbl] = mem[tbl].filter((r) => !(r[col1] === params[0] && r[col2] === params[1]));
+      return { affectedRows: before - mem[tbl].length };
+    }
+    return { affectedRows: 0 };
+  }
+  if (/^DELETE FROM (\w+) WHERE (\w+) = \?$/i.test(q)) {
+    const [, tbl, col] = q.match(/^DELETE FROM (\w+) WHERE (\w+) = \?$/i);
+    if (mem[tbl]) {
+      const before = mem[tbl].length;
+      mem[tbl] = mem[tbl].filter((r) => r[col] !== params[0]);
+      return { affectedRows: before - mem[tbl].length };
+    }
+    return { affectedRows: 0 };
   }
 
   return [];
@@ -927,19 +1066,32 @@ export async function optimizeDatabaseTables() {
 
 export async function writeSecurityAuditLog(eventType, ipAddress, userAgent, details) {
   try {
+    const rawDetails = typeof details === 'string' ? details : JSON.stringify(details || {});
     await sqlQuery(
       `INSERT INTO security_audit_logs (event_type, ip_address, user_agent, details_text, created_at)
        VALUES (?, ?, ?, ?, ?)`,
       [
-        eventType,
-        ipAddress || 'unknown',
+        String(eventType || 'SECURITY_EVENT').slice(0, 64),
+        String(ipAddress || 'unknown').slice(0, 64),
         String(userAgent || '').slice(0, 250),
-        typeof details === 'string' ? details : JSON.stringify(details || {}),
+        rawDetails.slice(0, 500),
         new Date().toISOString(),
       ]
     );
   } catch (err) {
     logger.warn({ err }, 'Security audit log insert warning');
+  }
+}
+
+export async function closeDatabase() {
+  if (reconnectTimer) {
+    clearInterval(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (mysqlPool) {
+    const pool = mysqlPool;
+    mysqlPool = null;
+    await pool.end().catch(() => {});
   }
 }
 

@@ -7,10 +7,14 @@
 // 5. Runtime 200MB/s IDM Turbo, Speed Limiter, Proxy/DoH & Engine Settings Store
 // ============================================================================
 
+import fs from 'node:fs';
+import path from 'node:path';
+
 const cacheStore = new Map();
 const inFlightPromises = new Map();
 const analyticsBatchQueue = [];
 let flushTimer = null;
+let lastFlushBatchFn = null;
 let writeBatchFlushesCount = 0;
 
 let totalRxBytes = 0;
@@ -21,6 +25,9 @@ let totalCoalescedHits = 0;
 let activeHttpConnections = 0;
 let peakTxBps = 0;
 let peakRxBps = 0;
+let emaLatencyMs = 0;
+let latencySamples = 0;
+let tempCleanerTimer = null;
 
 const BUCKET_COUNT = 30;
 const buckets = Array.from({ length: BUCKET_COUNT }, () => ({
@@ -59,6 +66,7 @@ export function recordTxBytes(bytes = 0) {
 }
 
 export function trackBackendTxRxMiddleware(req, res, next) {
+  const startedAtNs = process.hrtime.bigint();
   totalRequests += 1;
   activeHttpConnections += 1;
   currentBucket().reqs += 1;
@@ -91,6 +99,11 @@ export function trackBackendTxRxMiddleware(req, res, next) {
     if (!closed) {
       closed = true;
       activeHttpConnections = Math.max(0, activeHttpConnections - 1);
+      const elapsedMs = Number(process.hrtime.bigint() - startedAtNs) / 1e6;
+      if (Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+        latencySamples += 1;
+        emaLatencyMs = latencySamples === 1 ? elapsedMs : emaLatencyMs * 0.85 + elapsedMs * 0.15;
+      }
     }
   };
   res.on('finish', onDone);
@@ -149,6 +162,7 @@ export function clearReadThroughCache(prefix = '') {
 }
 
 export function enqueueHighTrafficAnalytics(flushBatchFn, tuple) {
+  lastFlushBatchFn = flushBatchFn;
   analyticsBatchQueue.push(tuple);
   if (analyticsBatchQueue.length >= 40) {
     const batch = analyticsBatchQueue.splice(0, 80);
@@ -164,6 +178,63 @@ export function enqueueHighTrafficAnalytics(flushBatchFn, tuple) {
       }
     }, 1200);
     flushTimer.unref?.();
+  }
+}
+
+export async function flushAnalyticsQueueNow() {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (!lastFlushBatchFn || analyticsBatchQueue.length === 0) return 0;
+  let flushed = 0;
+  while (analyticsBatchQueue.length > 0) {
+    const batch = analyticsBatchQueue.splice(0, 120);
+    await lastFlushBatchFn(batch).catch(() => {});
+    flushed += batch.length;
+  }
+  return flushed;
+}
+
+export function cleanExpiredTempFiles(tmpDir) {
+  if (!tmpDir || !fs.existsSync(tmpDir)) return 0;
+  const maxAgeMs = Math.max(1, Number(runtimeEnginePreferences.autoCleanTempHours) || 12) * 3600 * 1000;
+  const cutoff = Date.now() - maxAgeMs;
+  let removed = 0;
+  try {
+    const entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile() || ent.name === '.gitkeep') continue;
+      const fullPath = path.join(tmpDir, ent.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // Ignore race condition on in-flight file
+      }
+    }
+  } catch {
+    // Non-fatal cleanup helper
+  }
+  return removed;
+}
+
+export function startTempCleaner(tmpDir, intervalMs = 15 * 60 * 1000) {
+  stopTempCleaner();
+  cleanExpiredTempFiles(tmpDir);
+  tempCleanerTimer = setInterval(() => {
+    cleanExpiredTempFiles(tmpDir);
+  }, intervalMs);
+  tempCleanerTimer.unref?.();
+}
+
+export function stopTempCleaner() {
+  if (tempCleanerTimer) {
+    clearInterval(tempCleanerTimer);
+    tempCleanerTimer = null;
   }
 }
 
@@ -331,6 +402,6 @@ export function getBackendTrafficSnapshot(dbHealth = {}) {
     coalescedHits: tel.totalCoalescedHits,
     cacheEntries: tel.cacheEntriesCount,
     writeBatchFlushes: writeBatchFlushesCount,
-    avgLatencyMs: 1.4,
+    avgLatencyMs: Number(emaLatencyMs.toFixed(2)),
   };
 }

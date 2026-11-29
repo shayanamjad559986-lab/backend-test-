@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { assertSafeOutboundUrl, fetchSafeOutbound } from '../security/antiSsrfGuard.js';
+import { assertSafeOutboundUrl, fetchSafeOutbound, isHostnameMatch } from '../security/antiSsrfGuard.js';
 import { selectOptimalUpstreamUserAgent } from './idmTurboDownloader.js';
 import { AppError } from '../utils/errors.js';
 
@@ -12,7 +12,22 @@ export const STREAM_PROXY_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const STREAM_PROXY_TIMEOUT_MS = 300000; // 5 min per upstream request
 export const HLS_MANIFEST_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const HLS_SEGMENT_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const HLS_MAX_SEGMENTS = 3600;
 export const SUBTITLE_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+function sanitizeStreamContentType(rawType = 'video/mp4') {
+  const normalized = String(rawType || '').split(';')[0].trim().toLowerCase();
+  const forbidden = new Set([
+    'text/html',
+    'application/xhtml+xml',
+    'image/svg+xml',
+    'text/javascript',
+    'application/javascript',
+    'application/x-javascript',
+  ]);
+  if (!normalized || forbidden.has(normalized)) return 'application/octet-stream';
+  return rawType;
+}
 
 function byteLimitTransform(maxBytes, label) {
   let seen = 0;
@@ -58,19 +73,33 @@ export function streamLocalFileWithRange(
   const rangeHeader = req.headers.range;
 
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Content-Type', sanitizeStreamContentType(mimeType));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   applyContentDispositionHeader(res, downloadFileName);
 
   if (rangeHeader) {
-    const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
-    if (!match) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (!match || (!match[1] && !match[2]) || totalSize <= 0) {
       res.setHeader('Content-Range', `bytes */${totalSize}`);
       return res.status(416).end();
     }
-    const start = match[1] ? parseInt(match[1], 10) : 0;
-    const end = match[2] ? parseInt(match[2], 10) : totalSize - 1;
+    let start;
+    let end;
+    if (!match[1] && match[2]) {
+      // RFC 9110 suffix-byte-range-spec: bytes=-N
+      const suffix = parseInt(match[2], 10);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        return res.status(416).end();
+      }
+      start = Math.max(totalSize - suffix, 0);
+      end = totalSize - 1;
+    } else {
+      start = parseInt(match[1], 10);
+      end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+    }
 
-    if (start >= totalSize || end >= totalSize || start > end) {
+    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= totalSize || start > end) {
       res.setHeader('Content-Range', `bytes */${totalSize}`);
       return res.status(416).end();
     }
@@ -79,11 +108,13 @@ export function streamLocalFileWithRange(
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
     res.setHeader('Content-Length', chunkSize);
+    if (req.method === 'HEAD') return res.end();
     return fs.createReadStream(filePath, { start, end }).pipe(res);
   }
 
   res.status(200);
   res.setHeader('Content-Length', totalSize);
+  if (req.method === 'HEAD') return res.end();
   return fs.createReadStream(filePath).pipe(res);
 }
 
@@ -105,7 +136,7 @@ export async function proxyRemoteMediaStream(req, res, { asAttachment = false } 
     Accept: '*/*',
   };
 
-  if (customReferer && !parsed.hostname.includes('googlevideo.com')) {
+  if (customReferer && !isHostnameMatch(parsed.hostname, 'googlevideo.com')) {
     upstreamHeaders.Referer = customReferer;
   }
   if (req.headers.range) {
@@ -113,7 +144,9 @@ export async function proxyRemoteMediaStream(req, res, { asAttachment = false } 
   }
 
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
 
   let upstream;
   try {
@@ -138,24 +171,38 @@ export async function proxyRemoteMediaStream(req, res, { asAttachment = false } 
 
   if (!asAttachment && (contentType.includes('mpegurl') || parsed.pathname.endsWith('.m3u8'))) {
     const manifestText = await upstream.text();
+    if (manifestText.length > HLS_MANIFEST_MAX_BYTES) {
+      throw new AppError(413, 'STREAM_TOO_LARGE', 'HLS manifest exceeds the 10 MiB limit.');
+    }
+    const baseManifestUrl = upstream.url || parsed.toString();
+    const refParam = customReferer ? `&referer=${encodeURIComponent(customReferer)}` : '';
+    const wrapProxyUri = (rawUri) => {
+      const resolvedSeg = new URL(rawUri, baseManifestUrl).toString();
+      return `/api/v1/stream/proxy?url=${encodeURIComponent(resolvedSeg)}${refParam}`;
+    };
     const rewritten = manifestText
       .split('\n')
       .map((line) => {
         const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) return line;
-        const resolvedSeg = new URL(trimmed, parsed.toString()).toString();
-        return `/api/v1/stream/proxy?url=${encodeURIComponent(resolvedSeg)}`;
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#EXT-X-MAP:') || trimmed.startsWith('#EXT-X-MEDIA:')) {
+          return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${wrapProxyUri(uri)}"`);
+        }
+        if (trimmed.startsWith('#')) return line;
+        return wrapProxyUri(trimmed);
       })
       .join('\n');
 
     res.status(200);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Access-Control-Allow-Origin', '*');
     return res.send(rewritten);
   }
 
   res.status(upstream.status);
-  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Type', sanitizeStreamContentType(contentType));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
   res.setHeader('Access-Control-Allow-Origin', '*');
 
@@ -294,49 +341,92 @@ export async function streamHlsDownloadAsFile(req, res) {
   if (segments.length === 0) {
     throw new AppError(422, 'STREAM_UNAVAILABLE', 'This HLS playlist contains no media segments.');
   }
+  if (segments.length > HLS_MAX_SEGMENTS) {
+    throw new AppError(
+      413,
+      'STREAM_TOO_LARGE',
+      `HLS playlist exceeds the ${HLS_MAX_SEGMENTS}-segment safety cap.`
+    );
+  }
 
   res.status(200);
   res.setHeader('Content-Type', isFmp4 ? 'video/mp4' : 'video/mp2t');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', 'none');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'no-store');
   applyContentDispositionHeader(res, isFmp4 ? fileName.replace(/\.ts$/i, '.mp4') : fileName);
 
+  if (req.method === 'HEAD') {
+    return res.end();
+  }
+
   let clientGone = false;
-  req.on('close', () => {
-    clientGone = true;
+  res.on('close', () => {
+    if (!res.writableEnded) clientGone = true;
   });
 
-  const writeChunk = async (chunkUrl) => {
-    if (clientGone) return false;
-    let upstream;
+  const segmentHeaders = { ...extraHeaders };
+  if (!segmentHeaders.Referer) {
     try {
-      upstream = await fetchSafeOutbound(chunkUrl, {
-        headers: { 'User-Agent': selectOptimalUpstreamUserAgent(chunkUrl), Accept: '*/*' },
-        timeoutMs: 60000,
-      });
+      segmentHeaders.Referer = new URL(mediaBase).origin + '/';
     } catch {
-      return true;
+      // Ignore invalid origin
     }
-    if (!upstream.ok || !upstream.body) return true;
-    const segLen = Number(upstream.headers.get('content-length') || 0);
-    if (segLen > HLS_SEGMENT_MAX_BYTES) return true;
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    if (buffer.length > HLS_SEGMENT_MAX_BYTES) return true;
-    if (!res.write(buffer)) {
-      await new Promise((resolve) => res.once('drain', resolve));
+  }
+
+  const writeChunk = async (chunkUrl) => {
+    if (clientGone) return { ok: false, aborted: true };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (clientGone) return { ok: false, aborted: true };
+      try {
+        const upstream = await fetchSafeOutbound(chunkUrl, {
+          headers: {
+            'User-Agent': selectOptimalUpstreamUserAgent(chunkUrl),
+            Accept: '*/*',
+            ...segmentHeaders,
+          },
+          timeoutMs: 45000,
+        });
+        if (!upstream.ok || !upstream.body) {
+          if (attempt === 1) return { ok: false };
+          continue;
+        }
+        const segLen = Number(upstream.headers.get('content-length') || 0);
+        if (segLen > HLS_SEGMENT_MAX_BYTES) return { ok: false };
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        if (buffer.length > HLS_SEGMENT_MAX_BYTES) return { ok: false };
+        if (clientGone) return { ok: false, aborted: true };
+        if (!res.write(buffer)) {
+          await new Promise((resolve) => res.once('drain', resolve));
+        }
+        return { ok: true };
+      } catch {
+        if (attempt === 1) return { ok: false };
+      }
     }
-    return true;
+    return { ok: false };
   };
 
   try {
-    if (initSegment) await writeChunk(initSegment);
+    if (initSegment) {
+      const initResult = await writeChunk(initSegment);
+      if (!initResult.ok) return;
+    }
+    let consecutiveFailures = 0;
     for (const segmentUrl of segments) {
       if (clientGone) break;
-      await writeChunk(segmentUrl);
+      const result = await writeChunk(segmentUrl);
+      if (result.aborted) break;
+      if (!result.ok) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 3) break;
+      } else {
+        consecutiveFailures = 0;
+      }
     }
   } finally {
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 }
 

@@ -22,6 +22,15 @@ seoSitemapRouter.get('/robots.txt', (_req, res) => {
   );
 });
 
+function escapeXml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
 // Dynamic XML Sitemap indexing Homepage + Supported Sites + All SQL Programmatic /tools/:slug Pages!
 seoSitemapRouter.get(
   '/sitemap.xml',
@@ -32,14 +41,14 @@ seoSitemapRouter.get(
     ]);
 
     const cleanSlugs = new Set(
-      platforms.filter((p) => !p.isAdult).map((p) => p.seoSlug)
+      platforms.filter((p) => !p.isAdult && p.seoSlug).map((p) => p.seoSlug)
     );
     for (const k of keywords) {
       if (k.slug) cleanSlugs.add(k.slug);
     }
 
     const staticPaths = ['/', '/sites', '/player', '/albums'];
-    const toolPaths = Array.from(cleanSlugs).map((s) => `/tools/${s}`);
+    const toolPaths = Array.from(cleanSlugs).map((s) => `/tools/${encodeURIComponent(String(s))}`);
     const allPaths = [...staticPaths, ...toolPaths];
     const today = new Date().toISOString().slice(0, 10);
 
@@ -48,7 +57,7 @@ seoSitemapRouter.get(
 ${allPaths
   .map(
     (p) => `  <url>
-    <loc>${ENV.PUBLIC_SITE_URL}${p}</loc>
+    <loc>${escapeXml(`${ENV.PUBLIC_SITE_URL}${p}`)}</loc>
     <lastmod>${today}</lastmod>
     <changefreq>weekly</changefreq>
     <priority>${p === '/' ? '1.0' : '0.85'}</priority>
